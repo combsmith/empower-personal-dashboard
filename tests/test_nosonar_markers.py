@@ -50,7 +50,7 @@ def marker_violations(source, path="<memory>"):
             violations.append("%s: Python rule keys must be bare IDs, e.g. S1234" % where)
             continue
         reason = match.group("reason")
-        if not reason[:1].isspace() or not re.search(r"[A-Za-z0-9]", reason):
+        if not reason[:1].isspace() or not re.search(r"\w", reason):
             violations.append("%s: marker needs a reason after the rule" % where)
     return violations
 
