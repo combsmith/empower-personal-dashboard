@@ -3208,13 +3208,13 @@ class BeancountGenerator:
         # earlier release that omitted the option.
         updated_main = _ensure_fifo_booking_method(updated_main)
         if updated_main != current_main:
-            # NOSONAR pythonsecurity:S2083 — false positive. ``main_path`` is
+            # pythonsecurity:S2083 is a false positive here. ``main_path`` is
             # built by _contained_child_path from the constant BEAN_MAIN
             # (realpath-contained in ``dest``, a private staging directory) and
             # was checked by _verify_not_symlink; the taint engine mislabels the
             # ledger's own read-back content as a path source. The write target
             # is never derived from untrusted content.
-            main_path.write_text(updated_main, encoding="utf-8")  # NOSONAR
+            main_path.write_text(updated_main, encoding="utf-8")  # NOSONAR(S2083) path is a contained constant child of dest, not tainted
         return main_path
 
     def _write_modular_holdings(
@@ -3384,12 +3384,12 @@ class BeancountGenerator:
         # earlier release that omitted the option.
         patched_content = _ensure_fifo_booking_method(existing_content)
         if patched_content != existing_content:
-            # NOSONAR pythonsecurity:S2083 — false positive. ``target`` is the
+            # pythonsecurity:S2083 is a false positive here. ``target`` is the
             # path already validated by _prepare_ledger_path (NUL rejection +
             # leaf-and-parent symlink refusal + resolve()); the taint engine
             # mislabels the ledger's own read-back content as a path source. The
             # write target is never derived from untrusted content.
-            target.write_text(patched_content, encoding="utf-8")  # NOSONAR
+            target.write_text(patched_content, encoding="utf-8")  # NOSONAR(S2083) target validated by _prepare_ledger_path, not tainted
 
         with open(target, "a", encoding="utf-8") as f:
             f.write("".join(delta_chunks))
