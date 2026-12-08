@@ -148,7 +148,6 @@ class TestPinnedDir(unittest.TestCase):
         _safe_io.DIR_FD_SUPPORTED = False
         self.addCleanup(setattr, _safe_io, "DIR_FD_SUPPORTED", original)
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_path_fallback_refuses_symlinked_ancestor(self) -> None:
         # #167: the fallback checked only the leaf, so a symlinked ancestor
         # passed and ``mkdir(parents=True)`` created directories through it.
@@ -160,7 +159,6 @@ class TestPinnedDir(unittest.TestCase):
             PinnedDir(self.root / "link" / "child", create=True)
         self.assertEqual(list(real.iterdir()), [])
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_path_fallback_refuses_directory_swapped_for_symlink_after_pin(self) -> None:
         self._use_path_fallback()
         victim = self.root / "victim"
@@ -191,10 +189,7 @@ class TestPinnedDir(unittest.TestCase):
                 d.write_atomic("export.json", lambda f: f.write("NEW"))
         self.assertEqual(list(victim.iterdir()), [])
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_subdir_is_opened_relative_to_pinned_parent(self) -> None:
-        if not _safe_io.DIR_FD_SUPPORTED:
-            self.skipTest("requires dir_fd support")
         victim = self.root / "victim"
         victim.mkdir()
         outside = self.root / "outside"
@@ -203,12 +198,16 @@ class TestPinnedDir(unittest.TestCase):
         with PinnedDir(victim) as d:
             os.rename(victim, moved)
             victim.symlink_to(outside, target_is_directory=True)
-            with d.subdir("ledger", create=True) as ledger:
-                ledger.write_atomic("main.bean", lambda f: f.write("X"))
-            self.assertEqual((moved / "ledger" / "main.bean").read_text(encoding="utf-8"), "X")
+            if _safe_io.DIR_FD_SUPPORTED:
+                with d.subdir("ledger", create=True) as ledger:
+                    ledger.write_atomic("main.bean", lambda f: f.write("X"))
+                self.assertEqual((moved / "ledger" / "main.bean").read_text(encoding="utf-8"), "X")
+            else:
+                # Without directory FDs the swapped parent must be refused instead.
+                with self.assertRaises(ValueError):
+                    d.subdir("ledger", create=True)
         self.assertEqual(list(outside.iterdir()), [])
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_subdir_refuses_swapped_parent_in_fallback(self) -> None:
         victim = self.root / "victim"
         victim.mkdir()
@@ -237,7 +236,6 @@ class TestPinnedDir(unittest.TestCase):
             _safe_io.DIR_FD_SUPPORTED = original
         self.assertEqual((self.root / "ledger" / "main.bean").read_text(encoding="utf-8"), "X")
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_subdir_refuses_symlinked_child(self) -> None:
         (self.root / "real").mkdir()
         (self.root / "ledger").symlink_to(self.root / "real", target_is_directory=True)
@@ -275,7 +273,6 @@ class TestPinnedDir(unittest.TestCase):
                 d.write_temp("a.txt", explode)
         self.assertEqual(list(self.root.iterdir()), [])
 
-    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_open_private_append_creates_owner_only_and_appends(self) -> None:
         previous = os.umask(0o022)
         try:
@@ -290,7 +287,6 @@ class TestPinnedDir(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
         self.assertEqual(log.read_text(encoding="utf-8"), "one\ntwo\n")
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_open_private_append_refuses_symlinked_leaf(self) -> None:
         for fallback in (False, True):
             with self.subTest(fallback=fallback):
@@ -309,7 +305,6 @@ class TestPinnedDir(unittest.TestCase):
                 finally:
                     _safe_io.DIR_FD_SUPPORTED = original
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
     def test_open_private_append_refuses_fifo_without_blocking(self) -> None:
         fifo = self.root / "debug.log"
         os.mkfifo(fifo)
