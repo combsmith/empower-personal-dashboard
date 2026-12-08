@@ -352,5 +352,41 @@ class TestLockFiles(unittest.TestCase):
                     self.assertIn(name, locked)
 
 
+PIP_AUDIT_LOCK = ROOT / "scripts" / "pip-audit-requirements.txt"
+# Package -> first release that fixes every known advisory against an older pin.
+# Lets the OpenSSF Scorecard Vulnerabilities check (issue #234) flag a
+# regression here instead of only after the next scan.
+PIP_AUDIT_MIN_VERSIONS = {
+    "filelock": (4, 3, 0),
+}
+
+
+def _version_tuple(version: str) -> tuple:
+    """Parse a plain dotted release (e.g. ``4.3.3``) into an int tuple."""
+    return tuple(int(part) for part in version.split("."))
+
+
+class TestPipAuditLock(unittest.TestCase):
+    def test_every_entry_is_exact_and_hashed(self):
+        """Verify the pip-audit tool lock pins exact versions with hashes."""
+        entries = _lock_entries(PIP_AUDIT_LOCK)
+        self.assertTrue(entries, "pip-audit lock has no entries")
+        for entry in entries:
+            with self.subTest(entry=entry.split()[0]):
+                self.assertRegex(entry, r"^[A-Za-z0-9._-]+==\S+")
+                self.assertIn("--hash=sha256:", entry)
+
+    def test_no_known_vulnerable_pins(self):
+        """Verify pins stay at or above the releases that fix known advisories."""
+        pins = {}
+        for entry in _lock_entries(PIP_AUDIT_LOCK):
+            name, version = entry.split()[0].split("==", 1)
+            pins[_normalize(name)] = version
+        for name, minimum in PIP_AUDIT_MIN_VERSIONS.items():
+            with self.subTest(package=name):
+                self.assertIn(name, pins)
+                self.assertGreaterEqual(_version_tuple(pins[name]), minimum)
+
+
 if __name__ == "__main__":
     unittest.main()
