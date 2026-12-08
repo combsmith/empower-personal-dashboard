@@ -363,7 +363,7 @@ PIP_AUDIT_MIN_VERSIONS = {
 
 def _version_tuple(version: str) -> tuple:
     """Parse a plain dotted release (e.g. ``4.3.3``) into an int tuple."""
-    return tuple(int(part) for part in version.split("."))
+    return tuple(int(part) for part in re.findall(r"\d+", version)[:3])
 
 
 class TestPipAuditLock(unittest.TestCase):
@@ -383,9 +383,10 @@ class TestPipAuditLock(unittest.TestCase):
             name, version = entry.split()[0].split("==", 1)
             pins[_normalize(name)] = version
         for name, minimum in PIP_AUDIT_MIN_VERSIONS.items():
+            normalized_name = _normalize(name)
             with self.subTest(package=name):
-                self.assertIn(name, pins)
-                self.assertGreaterEqual(_version_tuple(pins[name]), minimum)
+                self.assertIn(normalized_name, pins)
+                self.assertGreaterEqual(_version_tuple(pins[normalized_name]), minimum)
 
 
 if __name__ == "__main__":
