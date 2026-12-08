@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Iterator, List
 
 import yaml
+from packaging.version import InvalidVersion, Version
 
 try:
     import tomllib
@@ -361,16 +362,16 @@ PIP_AUDIT_MIN_VERSIONS = {
 }
 
 
-def _version_tuple(version: str) -> tuple:
-    """Parse a final dotted release (e.g. ``4.3.3``) into an int tuple.
+def _version_tuple(version: str) -> Version:
+    """Parse a version string using PEP 440 semantics for proper pre-release ordering.
 
-    Pre/post/dev/local versions (``4.3.0rc1``) are rejected: they don't order
-    like their numeric prefix under PEP 440, so a lock must pin a final release.
+    Returns a Version object that properly orders pre-releases before their
+    corresponding final releases per PEP 440 (e.g. 4.3.0rc1 < 4.3.0).
     """
-    if not re.fullmatch(r"\d+(\.\d+)*", version):
-        raise ValueError(f"not a final dotted release: {version!r}")
-    parts = [int(part) for part in version.split(".")]
-    return tuple(parts + [0] * (3 - len(parts)))
+    try:
+        return Version(version)
+    except InvalidVersion:
+        raise ValueError(f"invalid version: {version!r}")
 
 
 class TestPipAuditLock(unittest.TestCase):
@@ -393,7 +394,8 @@ class TestPipAuditLock(unittest.TestCase):
             normalized_name = _normalize(name)
             with self.subTest(package=name):
                 self.assertIn(normalized_name, pins)
-                self.assertGreaterEqual(_version_tuple(pins[normalized_name]), minimum)
+                min_version = Version(".".join(str(x) for x in minimum))
+                self.assertGreaterEqual(_version_tuple(pins[normalized_name]), min_version)
 
 
 if __name__ == "__main__":
