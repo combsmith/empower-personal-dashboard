@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Iterator, List
 
 import yaml
+from packaging.version import InvalidVersion, Version
 
 try:
     import tomllib
@@ -350,6 +351,51 @@ class TestLockFiles(unittest.TestCase):
                 name = _normalize(_NAME.match(spec).group(1))
                 with self.subTest(lock=lock, requirement=name):
                     self.assertIn(name, locked)
+
+
+PIP_AUDIT_LOCK = ROOT / "scripts" / "pip-audit-requirements.txt"
+# Package -> first release that fixes every known advisory against an older pin.
+# Lets the OpenSSF Scorecard Vulnerabilities check (issue #234) flag a
+# regression here instead of only after the next scan.
+PIP_AUDIT_MIN_VERSIONS = {
+    "filelock": (4, 3, 0),
+}
+
+
+def _version_tuple(version: str) -> Version:
+    """Parse a version string using PEP 440 semantics for proper pre-release ordering.
+
+    Returns a Version object that properly orders pre-releases before their
+    corresponding final releases per PEP 440 (e.g. 4.3.0rc1 < 4.3.0).
+    """
+    try:
+        return Version(version)
+    except InvalidVersion:
+        raise ValueError(f"invalid version: {version!r}")
+
+
+class TestPipAuditLock(unittest.TestCase):
+    def test_every_entry_is_exact_and_hashed(self):
+        """Verify the pip-audit tool lock pins exact versions with hashes."""
+        entries = _lock_entries(PIP_AUDIT_LOCK)
+        self.assertTrue(entries, "pip-audit lock has no entries")
+        for entry in entries:
+            with self.subTest(entry=entry.split()[0]):
+                self.assertRegex(entry, r"^[A-Za-z0-9._-]+==\S+")
+                self.assertIn("--hash=sha256:", entry)
+
+    def test_no_known_vulnerable_pins(self):
+        """Verify pins stay at or above the releases that fix known advisories."""
+        pins = {}
+        for entry in _lock_entries(PIP_AUDIT_LOCK):
+            name, version = entry.split()[0].split("==", 1)
+            pins[_normalize(name)] = version
+        for name, minimum in PIP_AUDIT_MIN_VERSIONS.items():
+            normalized_name = _normalize(name)
+            with self.subTest(package=name):
+                self.assertIn(normalized_name, pins)
+                min_version = Version(".".join(str(x) for x in minimum))
+                self.assertGreaterEqual(_version_tuple(pins[normalized_name]), min_version)
 
 
 if __name__ == "__main__":

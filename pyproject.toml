@@ -50,6 +50,7 @@ keyring = [
 test = [
     "beancount>=3.0.0",
     "jsonschema[format-nongpl]>=4.20.0",
+    "packaging>=21.0",
     "referencing>=0.30.0",
     "pyyaml>=6.0",
     "tomli>=1.1.0; python_version < '3.11'",
