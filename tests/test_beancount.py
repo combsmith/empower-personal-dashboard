@@ -9,6 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from empower_personal_dashboard import _safe_io
+from empower_personal_dashboard._safe_io import PinnedDir
+
 from empower_personal_dashboard.models import (
     AccountBalance,
     DashboardBalances,
@@ -2559,14 +2562,14 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
             real_replace = os.replace
             replace_calls = 0
 
-            def failing_replace(src, dst):
+            def failing_replace(src, dst, **kwargs):
                 nonlocal replace_calls
                 if ".bak" in str(dst) or ".bak" in str(src):
-                    return real_replace(src, dst)
+                    return real_replace(src, dst, **kwargs)
                 replace_calls += 1
                 if replace_calls > 1:
                     raise OSError("Simulated I/O commit error")
-                return real_replace(src, dst)
+                return real_replace(src, dst, **kwargs)
 
             with patch("os.replace", side_effect=failing_replace):
                 with self.assertRaises(OSError):
@@ -2657,6 +2660,141 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
             with self.assertRaises(ValueError):
                 BeancountGenerator._commit_staged_files([sf], link)
             self.assertEqual(list(real.iterdir()), [])
+
+    def test_export_modular_ledger_commits_into_pinned_dir_after_swap(self):
+        # #167: the destination is pinned by fd before generation, so swapping
+        # its path for a symlink mid-export cannot redirect the commit.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            dest = root / "ledger"
+            dest.mkdir()
+            (dest / "main.bean").write_text("ORIGINAL_MAIN\n", encoding="utf-8")
+            outside = root / "outside"
+            outside.mkdir()
+            moved = root / "ledger_moved"
+            real_generate = self.generator.generate_accounts_bean
+
+            def swap_then_generate(*args, **kwargs):
+                os.rename(dest, moved)
+                try:
+                    dest.symlink_to(outside, target_is_directory=True)
+                except (OSError, NotImplementedError):
+                    # Symlink creation can need privileges (e.g. Windows); a
+                    # plain directory replacement exercises the same swap.
+                    dest.mkdir()
+                return real_generate(*args, **kwargs)
+
+            test_holdings = DashboardHoldings(
+                as_of_date="2026-10-01", total_value=100.0,
+                holdings=[{"ticker": "VTI", "quantity": 1.0}],
+            )
+            with patch.object(self.generator, "generate_accounts_bean", side_effect=swap_then_generate):
+                try:
+                    self.generator.export_modular_ledger(destination_dir=dest, holdings=test_holdings)
+                except ValueError as exc:
+                    # Platforms without dir_fd cannot pin; refusing is the safe outcome there.
+                    if _safe_io.DIR_FD_SUPPORTED:
+                        raise
+                    self.assertRegex(
+                        str(exc),
+                        "symlinked or non-directory component|replaced since it was pinned|no longer exists",
+                    )
+                else:
+                    self.assertTrue(_safe_io.DIR_FD_SUPPORTED)
+                    self.assertIn("accounts.bean", [p.name for p in moved.iterdir()])
+                    self.assertIn('include "holdings.bean"', (moved / "main.bean").read_text(encoding="utf-8"))
+
+            self.assertEqual(list(outside.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_export_modular_ledger_keeps_existing_file_mode(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dest = Path(tmp_dir).resolve() / "ledger"
+            dest.mkdir()
+            existing = dest / "accounts.bean"
+            existing.write_text("ORIGINAL\n", encoding="utf-8")
+            os.chmod(existing, 0o400)
+            self.generator.export_modular_ledger(destination_dir=dest)
+            self.assertEqual(existing.stat().st_mode & 0o777, 0o400)
+            self.assertEqual((dest / "prices.bean").stat().st_mode & 0o777, 0o600)
+
+    def test_export_modular_ledger_pinned_backup_cleanup_failure_keeps_new_files(self):
+        # #167: backups are removed relative to the pinned directory; a failed
+        # removal is logged and must not roll back the committed ledger.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dest = Path(tmp_dir) / "ledger"
+            dest.mkdir()
+            (dest / "main.bean").write_text("ORIGINAL_MAIN\n", encoding="utf-8")
+            (dest / "accounts.bean").write_text("ORIGINAL_ACCOUNTS\n", encoding="utf-8")
+
+            with patch.object(PinnedDir, "unlink", side_effect=PermissionError("cleanup denied")) as unlink:
+                with self.assertLogs("empower_personal_dashboard.beancount", level="WARNING"):
+                    paths = self.generator.export_modular_ledger(destination_dir=dest)
+
+            self.assertTrue(unlink.called)
+            self.assertTrue(paths)
+            self.assertNotEqual((dest / "main.bean").read_text(encoding="utf-8"), "ORIGINAL_MAIN\n")
+            self.assertNotEqual((dest / "accounts.bean").read_text(encoding="utf-8"), "ORIGINAL_ACCOUNTS\n")
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
+    def test_export_modular_ledger_still_refuses_already_symlinked_destination(self):
+        # The pathname guard runs before pinning: a destination that is
+        # already a symlink is refused, never pinned through.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            outside = root / "outside"
+            outside.mkdir()
+            link = root / "ledger"
+            link.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                self.generator.export_modular_ledger(destination_dir=link)
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_export_modular_ledger_writes_relative_to_caller_pinned_parent(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            parent = root / "export"
+            parent.mkdir()
+            with PinnedDir(parent) as pinned_parent:
+                real_generate = self.generator.generate_accounts_bean
+                moved = root / "export_moved"
+
+                def swap_then_generate(*args, **kwargs):
+                    # Replace the parent after the pathname check: the ledger
+                    # must still land in the pinned (renamed) parent.
+                    os.rename(parent, moved)
+                    parent.mkdir()
+                    return real_generate(*args, **kwargs)
+
+                with patch.object(self.generator, "generate_accounts_bean", side_effect=swap_then_generate):
+                    try:
+                        paths = self.generator.export_modular_ledger(
+                            destination_dir=parent / "ledger", parent_dir=pinned_parent,
+                        )
+                    except ValueError as exc:
+                        # Without dir_fd the swap is detected and refused instead.
+                        if _safe_io.DIR_FD_SUPPORTED:
+                            raise
+                        self.assertRegex(str(exc), "replaced since it was pinned|non-directory or symlinked")
+                        paths = None
+            self.assertEqual(list(parent.iterdir()), [])
+            if paths is not None:
+                self.assertEqual(
+                    sorted(p.name for p in paths),
+                    sorted(["main.bean", "accounts.bean", "balances.bean", "holdings.bean", "prices.bean", "transactions.bean"]),
+                )
+                self.assertTrue((moved / "ledger" / "main.bean").is_file())
+
+    def test_export_modular_ledger_rejects_destination_outside_pinned_parent(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            (root / "a").mkdir()
+            with PinnedDir(root / "a") as pinned_parent:
+                with self.assertRaises(ValueError):
+                    self.generator.export_modular_ledger(
+                        destination_dir=root / "b" / "ledger", parent_dir=pinned_parent,
+                    )
+            self.assertFalse((root / "b").exists())
 
     def test_short_position_opposite_sign_does_not_inherit_cost_basis(self):
         lines = []

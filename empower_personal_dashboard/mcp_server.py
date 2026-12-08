@@ -1081,11 +1081,16 @@ def create_mcp_server(
                     if bean_err:
                         return bean_err
 
+                # Pin ledger/ relative to the already-pinned export directory:
+                # the generator still refuses a destination already swapped for
+                # a symlink, and a swap after that check cannot redirect the
+                # ledger outside the authorized root (#167).
                 b_files = b_gen.export_modular_ledger(
                     destination_dir=ledger_dir,
                     balances=balances,
                     holdings=holdings,
                     transactions=tx_data,
+                    parent_dir=dest_dir,
                 )
                 for bf in b_files:
                     files_created.append({"file": str(bf), "format": "beancount", "records": None})

@@ -1812,6 +1812,56 @@ class TestExportDataDirectoryPinning(unittest.TestCase):
             self.assertEqual(list(attacker_dir.iterdir()), [])
             self.assertEqual([p.name for p in moved["dir"].iterdir()], ["empower_balances.json"])
 
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
+    def test_beancount_ledger_pinned_when_destination_swapped_after_check(self) -> None:
+        # #167: a swap that lands after the ledger path check (here, during
+        # ledger generation) must not redirect the ledger commit: ledger/ is
+        # pinned relative to the already-pinned export directory.
+        from empower_personal_dashboard import _safe_io
+        from empower_personal_dashboard.beancount import BeancountGenerator
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            export_root = root / "exports"
+            victim_dir = export_root / "run"
+            victim_dir.mkdir(parents=True)
+            attacker_dir = root / "outside"
+            attacker_dir.mkdir()
+            moved: dict = {}
+            real_generate = BeancountGenerator.generate_accounts_bean
+
+            def swap_then_generate(gen_self, *args, **kwargs):
+                if "dir" not in moved:
+                    moved["dir"] = self._swap_dir_for_symlink(victim_dir, attacker_dir)
+                return real_generate(gen_self, *args, **kwargs)
+
+            with patch.dict(os.environ, {"EMPOWER_EXPORT_ROOT": str(export_root)}):
+                with patch("empower_personal_dashboard.mcp_server.FastMCP", FastMCP or _FakeFastMCP):
+                    with patch.object(BeancountGenerator, "generate_accounts_bean", swap_then_generate):
+                        server = create_mcp_server(client=EmpowerDashboardClient(mock_mode=True))
+                        payload = self._run_export(
+                            server,
+                            {
+                                "destination_dir": str(victim_dir),
+                                "scope": "balances",
+                                "export_csv": False,
+                                "export_beancount": True,
+                            },
+                        )
+
+            self.assertEqual(list(attacker_dir.iterdir()), [])
+            if not _safe_io.DIR_FD_SUPPORTED:
+                # Without dir_fd the swap is detected and refused instead.
+                self.assertEqual(payload["status"], "error", payload)
+                return
+            self.assertEqual(payload["status"], "success", payload)
+            pinned = moved["dir"]
+            self.assertEqual(sorted(p.name for p in pinned.iterdir()), ["empower_balances.json", "ledger"])
+            self.assertEqual(
+                sorted(p.name for p in (pinned / "ledger").iterdir()),
+                ["accounts.bean", "balances.bean", "holdings.bean", "main.bean", "prices.bean", "transactions.bean"],
+            )
+
     def test_export_writes_preserve_existing_file_mode(self) -> None:
         # Atomic replacement must not widen (or reset) an existing export's mode.
         with tempfile.TemporaryDirectory() as tmpdir:
