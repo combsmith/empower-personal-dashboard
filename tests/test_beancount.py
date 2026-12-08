@@ -2706,7 +2706,6 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
 
             self.assertEqual(list(outside.iterdir()), [])
 
-    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_export_modular_ledger_keeps_existing_file_mode(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             dest = Path(tmp_dir).resolve() / "ledger"
@@ -2736,7 +2735,6 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
             self.assertNotEqual((dest / "main.bean").read_text(encoding="utf-8"), "ORIGINAL_MAIN\n")
             self.assertNotEqual((dest / "accounts.bean").read_text(encoding="utf-8"), "ORIGINAL_ACCOUNTS\n")
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_export_modular_ledger_still_refuses_already_symlinked_destination(self):
         # The pathname guard runs before pinning: a destination that is
         # already a symlink is refused, never pinned through.

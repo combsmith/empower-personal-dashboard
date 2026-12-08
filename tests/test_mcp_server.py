@@ -1812,7 +1812,6 @@ class TestExportDataDirectoryPinning(unittest.TestCase):
             self.assertEqual(list(attacker_dir.iterdir()), [])
             self.assertEqual([p.name for p in moved["dir"].iterdir()], ["empower_balances.json"])
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_beancount_ledger_pinned_when_destination_swapped_after_check(self) -> None:
         # #167: a swap that lands after the ledger path check (here, during
         # ledger generation) must not redirect the ledger commit: ledger/ is

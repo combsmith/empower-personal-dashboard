@@ -2275,7 +2275,6 @@ class TestLocalFileHandlingHardening(unittest.TestCase):
                 _PrivateFileHandler(link, mode="a", encoding="utf-8")
             self.assertEqual(target.read_text(encoding="utf-8"), "UNTOUCHED")
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
     def test_log_ancestor_swapped_after_validation_creates_nothing_outside(self):
         # #167: the log's parent directories were created with
         # ``mkdir(parents=True)`` on the validated pathname, so an ancestor
