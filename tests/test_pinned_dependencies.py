@@ -362,8 +362,15 @@ PIP_AUDIT_MIN_VERSIONS = {
 
 
 def _version_tuple(version: str) -> tuple:
-    """Parse a plain dotted release (e.g. ``4.3.3``) into an int tuple."""
-    return tuple(int(part) for part in re.findall(r"\d+", version)[:3])
+    """Parse a final dotted release (e.g. ``4.3.3``) into an int tuple.
+
+    Pre/post/dev/local versions (``4.3.0rc1``) are rejected: they don't order
+    like their numeric prefix under PEP 440, so a lock must pin a final release.
+    """
+    if not re.fullmatch(r"\d+(\.\d+)*", version):
+        raise ValueError(f"not a final dotted release: {version!r}")
+    parts = [int(part) for part in version.split(".")]
+    return tuple(parts + [0] * (3 - len(parts)))
 
 
 class TestPipAuditLock(unittest.TestCase):
