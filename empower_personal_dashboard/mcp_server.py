@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from empower_personal_dashboard._safe_io import PinnedDir
+from empower_personal_dashboard._safe_io import PinnedDir, is_link_like_path
 from empower_personal_dashboard.cli import (
     format_currency,
     render_balances_markdown,
@@ -907,7 +907,9 @@ def create_mcp_server(
                 }
 
             raw_dest = Path(destination_dir).expanduser()
-            if raw_dest.is_symlink():
+            # Refuse a symlink or Windows junction (which ``is_symlink()`` misses)
+            # before ``resolve()`` silently follows it.
+            if is_link_like_path(raw_dest):
                 return {
                     "status": "error",
                     "error_code": "ACCESS_DENIED",
@@ -1032,7 +1034,7 @@ def create_mcp_server(
 
                 if beancount_map_path:
                     raw_map = Path(beancount_map_path).expanduser()
-                    if raw_map.is_symlink():
+                    if is_link_like_path(raw_map):
                         return {
                             "status": "error",
                             "error_code": "ACCESS_DENIED",
@@ -1081,11 +1083,16 @@ def create_mcp_server(
                     if bean_err:
                         return bean_err
 
+                # Pin ledger/ relative to the already-pinned export directory:
+                # the generator still refuses a destination already swapped for
+                # a symlink, and a swap after that check cannot redirect the
+                # ledger outside the authorized root (#167).
                 b_files = b_gen.export_modular_ledger(
                     destination_dir=ledger_dir,
                     balances=balances,
                     holdings=holdings,
                     transactions=tx_data,
+                    parent_dir=dest_dir,
                 )
                 for bf in b_files:
                     files_created.append({"file": str(bf), "format": "beancount", "records": None})
