@@ -2671,8 +2671,10 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
             os.rename(dest, moved)
             try:
                 dest.symlink_to(outside, target_is_directory=True)
-            except OSError as e:
-                raise unittest.SkipTest(f"Cannot create symlink (platform limitation): {e}") from e
+            except OSError:
+                # No symlink privilege (e.g. Windows): swap in a different
+                # directory instead, which equally changes the path's identity.
+                dest.mkdir()
             return real_generate(*args, **kwargs)
 
         return patch.object(self.generator, "generate_accounts_bean", side_effect=swap_then_generate)
@@ -2681,7 +2683,6 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
         as_of_date="2026-10-01", total_value=100.0, holdings=[{"ticker": "VTI", "quantity": 1.0}],
     )
 
-    @unittest.skipUnless(_safe_io.DIR_FD_SUPPORTED, "requires dir_fd support")
     def test_export_modular_ledger_commits_into_pinned_dir_after_swap(self):
         # The destination is pinned by fd before generation, so swapping its
         # path for a symlink after the path check cannot redirect the commit.
@@ -2694,6 +2695,12 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
             outside.mkdir()
             moved = root / "ledger_moved"
             with self._swap_during_generation(dest, outside, moved):
+                if not _safe_io.DIR_FD_SUPPORTED:
+                    # Identity re-check fallback: the swap is refused instead.
+                    with self.assertRaisesRegex(ValueError, "changed since it was pinned"):
+                        self.generator.export_modular_ledger(destination_dir=dest, holdings=self._VTI_HOLDINGS)
+                    self.assertEqual(list(outside.iterdir()), [])
+                    return
                 paths = self.generator.export_modular_ledger(destination_dir=dest, holdings=self._VTI_HOLDINGS)
             self.assertEqual(list(outside.iterdir()), [])
             self.assertEqual(

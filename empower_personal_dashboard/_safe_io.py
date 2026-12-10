@@ -289,6 +289,16 @@ class PinnedDir:
         """Best-effort cleanup that never masks the error being handled."""
         try:
             self.unlink(name)
+            return
+        except PermissionError:
+            pass
+        except (OSError, ValueError):
+            return
+        # A read-only temp file cannot be unlinked on Windows: clear the
+        # attribute on this owned file and retry.
+        try:
+            os.chmod(self._target(name), 0o600, **self._dir_kw())
+            self.unlink(name)
         except (OSError, ValueError):
             pass
 
@@ -355,18 +365,24 @@ class PinnedDir:
         tmp_name = f".{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
         fd = os.open(self._target(tmp_name), flags, 0o600, **self._dir_kw())
+        f: Optional[IO[str]] = None
         try:
             if mode is not None and hasattr(os, "fchmod"):
                 os.fchmod(fd, mode)
             f = os.fdopen(fd, "w", encoding="utf-8", newline=newline)
-            fd = -1  # now owned by ``f``
             with f:
                 write_body(f)
                 f.flush()
                 os.fsync(f.fileno())
+            if mode is not None and not hasattr(os, "fchmod"):
+                # No fchmod (Windows, Python < 3.13): apply the mode (e.g. the
+                # read-only attribute) once the content is written and closed.
+                os.chmod(self._target(tmp_name), mode, **self._dir_kw())
         except BaseException:
             try:
-                if fd != -1:
+                if f is not None:
+                    f.close()
+                else:
                     os.close(fd)
             finally:
                 self._discard(tmp_name)
@@ -396,11 +412,6 @@ class PinnedDir:
                 # Permission bits only: never carry setuid/setgid/sticky over.
                 final_mode = stat.S_IMODE(st.st_mode) & 0o777
         tmp_name = self.write_temp(name, write_body, mode=final_mode, newline=newline)
-        if final_mode is not None and not hasattr(os, "fchmod"):
-            try:
-                os.chmod(self._target(tmp_name), final_mode, **self._dir_kw())
-            except OSError:
-                pass
         try:
             self.replace(tmp_name, name)
         except BaseException:

@@ -3382,13 +3382,11 @@ class BeancountGenerator:
         When append=True and the file exists, preserves prior accounting entries and appends
         new balance assertions and non-duplicate transactions.
 
-        Note: Single-file exports use path-based operations validated by ``_prepare_ledger_path``
-        (which refuses symlinked targets and parents), rather than file-descriptor pinning used
-        by ``export_modular_ledger``. This is acceptable because (1) the path validation prevents
-        symlink-swap attacks, (2) a single-file write is atomic relative to the file, and
-        (3) the simpler scope doesn't warrant the complexity of descriptor-based pinning.
-        Callers requiring descriptor-based protection should wrap the parent directory with
-        ``PinnedDir`` if needed.
+        Note: Single-file exports use point-in-time pathname validation by
+        ``_prepare_ledger_path`` (which refuses symlinked targets and parents). They
+        do not provide descriptor-relative protection against a later path swap, and
+        the write is not an atomic replace. Use ``export_modular_ledger`` when
+        descriptor-pinned, atomic commits are required.
         """
         target = _prepare_ledger_path(filepath, is_dir=False)
         target.parent.mkdir(parents=True, exist_ok=True)

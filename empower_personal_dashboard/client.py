@@ -119,7 +119,11 @@ class _PrivateFileHandler(logging.FileHandler):
         log_path = Path(self.baseFilename)
         with PinnedDir(log_path.parent, create=True) as log_dir:
             fd = log_dir.open_private_append(log_path.name)
-        return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        try:
+            return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        except BaseException:
+            os.close(fd)
+            raise
 
 
 def _clean_history_balances(raw_balances: Any) -> Dict[str, float]:
