@@ -365,9 +365,11 @@ class PinnedDir:
                 f.flush()
                 os.fsync(f.fileno())
         except BaseException:
-            if fd != -1:
-                os.close(fd)
-            self._discard(tmp_name)
+            try:
+                if fd != -1:
+                    os.close(fd)
+            finally:
+                self._discard(tmp_name)
             raise
         return tmp_name
 
@@ -394,6 +396,11 @@ class PinnedDir:
                 # Permission bits only: never carry setuid/setgid/sticky over.
                 final_mode = stat.S_IMODE(st.st_mode) & 0o777
         tmp_name = self.write_temp(name, write_body, mode=final_mode, newline=newline)
+        if final_mode is not None and not hasattr(os, "fchmod"):
+            try:
+                os.chmod(self._target(tmp_name), final_mode, **self._dir_kw())
+            except OSError:
+                pass
         try:
             self.replace(tmp_name, name)
         except BaseException:

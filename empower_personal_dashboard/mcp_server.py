@@ -915,6 +915,12 @@ def create_mcp_server(
                     "error_code": "ACCESS_DENIED",
                     "message": f"destination_dir '{destination_dir}' cannot be a symlink.",
                 }
+            if any(is_link_like_path(parent) for parent in raw_dest.parents):
+                return {
+                    "status": "error",
+                    "error_code": "ACCESS_DENIED",
+                    "message": f"destination_dir '{destination_dir}' has symlinked parents.",
+                }
 
             export_root = Path(os.environ.get("EMPOWER_EXPORT_ROOT", "./data")).expanduser().resolve()
             dest_path = raw_dest.resolve()
@@ -1039,6 +1045,12 @@ def create_mcp_server(
                             "status": "error",
                             "error_code": "ACCESS_DENIED",
                             "message": f"beancount_map_path '{beancount_map_path}' cannot be a symlink.",
+                        }
+                    if any(is_link_like_path(parent) for parent in raw_map.parents):
+                        return {
+                            "status": "error",
+                            "error_code": "ACCESS_DENIED",
+                            "message": f"beancount_map_path '{beancount_map_path}' has symlinked parents.",
                         }
                     resolved_map = raw_map.resolve()
                     if resolved_map.suffix.lower() not in (".yaml", ".yml", ".json"):

@@ -2344,6 +2344,7 @@ class TestLocalFileHandlingHardening(unittest.TestCase):
                     client._log_debug("synthetic fallback line")
                 for h in logger.handlers:
                     h.flush()
+                    h.close()
                 self.assertIn("synthetic fallback line", log_path.read_text(encoding="utf-8"))
         finally:
             restore()

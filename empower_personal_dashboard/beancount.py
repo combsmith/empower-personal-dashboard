@@ -3003,8 +3003,12 @@ class BeancountGenerator:
         if dest_dir is None:
             return []
         names = []
-        for name in dest_dir.listdir():
-            if not name.endswith(".bean") or name in STANDARD_MODULAR_BEANS or name.startswith("."):
+        try:
+            entries = dest_dir.listdir()
+        except PermissionError:
+            return []
+        for name in entries:
+            if not name.lower().endswith(".bean") or name in STANDARD_MODULAR_BEANS or name.startswith("."):
                 continue
             st = dest_dir.lstat(name)
             if st is not None and not is_link_like(st):
@@ -3094,7 +3098,7 @@ class BeancountGenerator:
                 dest_dir.unlink(backup_name)
             except (OSError, ValueError):
                 logger.warning("Ledger backup cleanup could not remove %s", backup_name, exc_info=True)
-        return [dest_dir.path / name for name in created_files]
+        return [dest_dir.path / name for name in created_files] if created_files else []
 
     def export_modular_ledger(
         self,
@@ -3377,6 +3381,14 @@ class BeancountGenerator:
 
         When append=True and the file exists, preserves prior accounting entries and appends
         new balance assertions and non-duplicate transactions.
+
+        Note: Single-file exports use path-based operations validated by ``_prepare_ledger_path``
+        (which refuses symlinked targets and parents), rather than file-descriptor pinning used
+        by ``export_modular_ledger``. This is acceptable because (1) the path validation prevents
+        symlink-swap attacks, (2) a single-file write is atomic relative to the file, and
+        (3) the simpler scope doesn't warrant the complexity of descriptor-based pinning.
+        Callers requiring descriptor-based protection should wrap the parent directory with
+        ``PinnedDir`` if needed.
         """
         target = _prepare_ledger_path(filepath, is_dir=False)
         target.parent.mkdir(parents=True, exist_ok=True)
