@@ -2669,7 +2669,10 @@ class TestShortPositionsCostBasisAndAtomicModularExport(unittest.TestCase):
 
         def swap_then_generate(*args, **kwargs):
             os.rename(dest, moved)
-            dest.symlink_to(outside, target_is_directory=True)
+            try:
+                dest.symlink_to(outside, target_is_directory=True)
+            except OSError as e:
+                raise unittest.SkipTest(f"Cannot create symlink (platform limitation): {e}") from e
             return real_generate(*args, **kwargs)
 
         return patch.object(self.generator, "generate_accounts_bean", side_effect=swap_then_generate)
