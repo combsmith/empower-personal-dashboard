@@ -3078,7 +3078,7 @@ class BeancountGenerator:
                 st = dest_dir.lstat(sf.name)
                 # Keep an existing ledger file's permission bits; a new file (or
                 # anything planted since the check above) gets owner-only.
-                target_mode = stat.S_IMODE(st.st_mode) & 0o777 if st is not None and stat.S_ISREG(st.st_mode) else 0o600
+                target_mode = stat.S_IMODE(st.st_mode) & 0o600 if st is not None and stat.S_ISREG(st.st_mode) else 0o600
                 content = sf.read_text(encoding="utf-8")
                 tmp_name = dest_dir.write_temp(sf.name, lambda f, text=content: f.write(text), mode=target_mode)
                 temp_files.append((tmp_name, sf.name))

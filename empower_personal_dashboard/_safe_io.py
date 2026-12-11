@@ -410,7 +410,7 @@ class PinnedDir:
             st = self.lstat(name)
             if st is not None and stat.S_ISREG(st.st_mode):
                 # Permission bits only: never carry setuid/setgid/sticky over.
-                final_mode = stat.S_IMODE(st.st_mode) & 0o777
+                final_mode = stat.S_IMODE(st.st_mode) & 0o600
         tmp_name = self.write_temp(name, write_body, mode=final_mode, newline=newline)
         try:
             self.replace(tmp_name, name)

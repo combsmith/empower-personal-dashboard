@@ -118,7 +118,7 @@ class TestPinnedDir(unittest.TestCase):
         for special in (stat.S_ISUID, stat.S_ISVTX):
             target.write_text("{}", encoding="utf-8")
             try:
-                os.chmod(target, 0o640 | special)
+                os.chmod(target, 0o644 | special)
             except OSError:
                 continue  # this platform refuses the bit on a regular file
             if not os.stat(target).st_mode & special:
@@ -128,9 +128,18 @@ class TestPinnedDir(unittest.TestCase):
                 with patch.object(_safe_io.os, "fchmod", wraps=os.fchmod) as fchmod:
                     with PinnedDir(self.root) as d:
                         d.write_atomic("export.json", lambda f: f.write("NEW"))
-                self.assertEqual([call.args[1] for call in fchmod.call_args_list], [0o640])
-                self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o640)
+                self.assertEqual([call.args[1] for call in fchmod.call_args_list], [0o600])
+                self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
         self.assertTrue(exercised, "no special mode bit could be set, so the mask was never exercised")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_write_atomic_narrows_existing_group_readable_file_to_owner_only(self) -> None:
+        target = self.root / "export.json"
+        target.write_text("{}", encoding="utf-8")
+        os.chmod(target, 0o644)
+        with PinnedDir(self.root) as d:
+            d.write_atomic("export.json", lambda f: f.write("NEW"))
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
 
     def test_path_fallback_round_trip(self) -> None:
         original = _safe_io.DIR_FD_SUPPORTED
