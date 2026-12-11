@@ -136,7 +136,7 @@ class TestPinnedDir(unittest.TestCase):
     def test_write_atomic_narrows_existing_group_readable_file_to_owner_only(self) -> None:
         target = self.root / "export.json"
         target.write_text("{}", encoding="utf-8")
-        os.chmod(target, 0o644)
+        os.chmod(target, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP)  # group-readable fixture
         with PinnedDir(self.root) as d:
             d.write_atomic("export.json", lambda f: f.write("NEW"))
         self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)

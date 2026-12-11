@@ -377,7 +377,9 @@ class PinnedDir:
             if mode is not None and not hasattr(os, "fchmod"):
                 # No fchmod (Windows, Python < 3.13): apply the mode (e.g. the
                 # read-only attribute) once the content is written and closed.
-                os.chmod(self._target(tmp_name), mode, **self._dir_kw())
+                # Only owner bits can matter here (read-only attribute), so never
+                # widen the file to group/other.
+                os.chmod(self._target(tmp_name), mode & 0o600, **self._dir_kw())
         except BaseException:
             try:
                 if f is not None:
