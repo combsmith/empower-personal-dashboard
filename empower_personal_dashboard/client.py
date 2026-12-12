@@ -114,8 +114,10 @@ class _PrivateFileHandler(logging.FileHandler):
     def _open(self):  # type: ignore[override]
         # Pin the parent directory, creating missing components one at a time
         # relative to their already-pinned parent, and open the log relative to
-        # it, so an ancestor swapped for a symlink after validation can redirect
-        # neither the file nor the directories created for it (#167).
+        # it, so with descriptor-relative operations an ancestor swapped for a
+        # symlink after validation can redirect neither the file nor the
+        # directories created for it (#167). The pathname fallback (no dir_fd)
+        # detects a change between operations but keeps a window inside each.
         log_path = Path(self.baseFilename)
         with PinnedDir(log_path.parent, create=True) as log_dir:
             fd = log_dir.open_private_append(log_path.name)

@@ -337,6 +337,13 @@ class TestPinnedDir(unittest.TestCase):
                 d.write_temp("a.txt", explode)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_write_temp_invalid_newline_keeps_original_error(self) -> None:
+        # fdopen failing must neither mask the ValueError with EBADF nor leak the temp file.
+        with PinnedDir(self.root) as d:
+            with self.assertRaises(ValueError):
+                d.write_temp("a.txt", lambda f: f.write("x"), newline="bogus")
+        self.assertEqual(list(self.root.iterdir()), [])
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
     def test_open_private_append_creates_owner_only_and_appends(self) -> None:
         previous = os.umask(0o022)

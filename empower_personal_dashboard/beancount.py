@@ -1129,6 +1129,11 @@ def _ensure_fifo_booking_method(content: str) -> str:
     return option_line + content
 
 
+def _is_bean_name(name: str) -> bool:
+    """True for a ``*.bean`` name: case-insensitive on Windows, case-sensitive elsewhere."""
+    return (name.lower() if os.name == "nt" else name).endswith(".bean")
+
+
 def _prepare_ledger_path(filepath: Union[str, Path], *, is_dir: bool) -> Path:
     """Resolve and validate a user-supplied ledger path before any write.
 
@@ -3008,7 +3013,7 @@ class BeancountGenerator:
         except PermissionError:
             return []
         for name in entries:
-            if not name.lower().endswith(".bean") or name in STANDARD_MODULAR_BEANS or name.startswith("."):
+            if not _is_bean_name(name) or name in STANDARD_MODULAR_BEANS or name.startswith("."):
                 continue
             st = dest_dir.lstat(name)
             if st is not None and not is_link_like(st):
@@ -3043,12 +3048,19 @@ class BeancountGenerator:
         dest: Path,
         pinned_dir: Optional[PinnedDir] = None,
     ) -> List[Path]:
-        """Atomically commit staged files to the destination directory.
+        """Commit staged files to the destination directory, one rename per file.
+
+        This is not an atomic commit of the whole ledger: ``main.bean`` is moved
+        to a backup before its replacement is installed, so a concurrent reader
+        can briefly see no ``main.bean`` or a mix of old and new files. A failure
+        triggers a best-effort rollback. Do not use it where atomic visibility of
+        the complete ledger is required.
 
         Every write, rename and rollback happens relative to the pinned
         destination (``pinned_dir``, or ``dest`` pinned here and created if
-        missing), so a symlink swapped in at the path after pinning cannot
-        redirect the commit (#167).
+        missing). With a descriptor-backed pin a symlink swapped in at the path
+        after pinning cannot redirect the commit (#167); on the pathname
+        fallback (no ``dir_fd``) a swap is detected between operations only.
         """
         if pinned_dir is not None:
             return BeancountGenerator._commit_into_pinned(staged_files, pinned_dir)
@@ -3125,6 +3137,9 @@ class BeancountGenerator:
         cannot redirect the ledger (#167). A caller that already pinned the
         parent directory passes it as ``parent_dir``; the destination is then
         pinned relative to it instead of being looked up by path again.
+
+        The no-redirection guarantee holds for descriptor-backed pins; on the
+        pathname fallback a swap is detected between operations, not within one.
         """
         dest = _prepare_ledger_path(destination_dir, is_dir=True)
         if parent_dir is not None and dest.parent != parent_dir.path:
@@ -3386,7 +3401,8 @@ class BeancountGenerator:
         ``_prepare_ledger_path`` (which refuses symlinked targets and parents). They
         do not provide descriptor-relative protection against a later path swap, and
         the write is not an atomic replace. Use ``export_modular_ledger`` when
-        descriptor-pinned, atomic commits are required.
+        descriptor-pinned commits are required (per-file renames, not an atomic
+        commit of the whole ledger).
         """
         target = _prepare_ledger_path(filepath, is_dir=False)
         target.parent.mkdir(parents=True, exist_ok=True)

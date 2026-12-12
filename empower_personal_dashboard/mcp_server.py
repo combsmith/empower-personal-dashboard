@@ -962,6 +962,44 @@ def create_mcp_server(
                     }
                 return None
 
+            # Validate the mapping path before any export file is written.
+            if export_beancount and beancount_map_path:
+                raw_map = Path(beancount_map_path).expanduser()
+                if is_link_like_path(raw_map):
+                    return {
+                        "status": "error",
+                        "error_code": "ACCESS_DENIED",
+                        "message": f"beancount_map_path '{beancount_map_path}' cannot be a symlink.",
+                    }
+                if any(is_link_like_path(parent) for parent in raw_map.parents):
+                    return {
+                        "status": "error",
+                        "error_code": "ACCESS_DENIED",
+                        "message": f"beancount_map_path '{beancount_map_path}' has symlinked parents.",
+                    }
+                resolved_map = raw_map.resolve()
+                if resolved_map.suffix.lower() not in (".yaml", ".yml", ".json"):
+                    return {
+                        "status": "error",
+                        "error_code": "INVALID_ARGUMENT",
+                        "message": f"beancount_map_path '{beancount_map_path}' must have a .yaml, .yml, or .json extension.",
+                    }
+                allowed_roots = [
+                    export_root,
+                    Path.cwd().resolve(),
+                    Path.home().resolve(),
+                ]
+                is_allowed = any(resolved_map.is_relative_to(root) for root in allowed_roots)
+                if not is_allowed:
+                    return {
+                        "status": "error",
+                        "error_code": "ACCESS_DENIED",
+                        "message": (
+                            f"beancount_map_path '{beancount_map_path}' resolves to '{resolved_map}' "
+                            f"which is outside approved configuration directories."
+                        ),
+                    }
+
             do_balances = scope_clean in ("all", "balances")
             do_holdings = scope_clean in ("all", "holdings")
             do_transactions = scope_clean in ("all", "transactions")
@@ -1037,43 +1075,6 @@ def create_mcp_server(
             beancount_warnings: List[str] = []
             if export_beancount:
                 from empower_personal_dashboard.beancount import BeancountGenerator, BeancountMapper
-
-                if beancount_map_path:
-                    raw_map = Path(beancount_map_path).expanduser()
-                    if is_link_like_path(raw_map):
-                        return {
-                            "status": "error",
-                            "error_code": "ACCESS_DENIED",
-                            "message": f"beancount_map_path '{beancount_map_path}' cannot be a symlink.",
-                        }
-                    if any(is_link_like_path(parent) for parent in raw_map.parents):
-                        return {
-                            "status": "error",
-                            "error_code": "ACCESS_DENIED",
-                            "message": f"beancount_map_path '{beancount_map_path}' has symlinked parents.",
-                        }
-                    resolved_map = raw_map.resolve()
-                    if resolved_map.suffix.lower() not in (".yaml", ".yml", ".json"):
-                        return {
-                            "status": "error",
-                            "error_code": "INVALID_ARGUMENT",
-                            "message": f"beancount_map_path '{beancount_map_path}' must have a .yaml, .yml, or .json extension.",
-                        }
-                    allowed_roots = [
-                        export_root,
-                        Path.cwd().resolve(),
-                        Path.home().resolve(),
-                    ]
-                    is_allowed = any(resolved_map.is_relative_to(root) for root in allowed_roots)
-                    if not is_allowed:
-                        return {
-                            "status": "error",
-                            "error_code": "ACCESS_DENIED",
-                            "message": (
-                                f"beancount_map_path '{beancount_map_path}' resolves to '{resolved_map}' "
-                                f"which is outside approved configuration directories."
-                            ),
-                        }
 
                 if balances is None:
                     try:

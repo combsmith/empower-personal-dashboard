@@ -359,21 +359,30 @@ class PinnedDir:
 
         The file is created owner-only (``0o600``); ``mode`` forces other
         permission bits before any content is written. The temp file is
-        removed if writing fails.
+        removed if writing fails; on the pathname fallback that cleanup is
+        best-effort, because a directory renamed after pinning fails the
+        identity check and the temp file is then left in the renamed directory
+        (the original error still propagates).
         """
         _check_name(name)
         tmp_name = f".{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
         fd = os.open(self._target(tmp_name), flags, 0o600, **self._dir_kw())
-        f: Optional[IO[str]] = None
         try:
             if mode is not None and hasattr(os, "fchmod"):
                 os.fchmod(fd, mode)
-            f = os.fdopen(fd, "w", encoding="utf-8", newline=newline)
-            with f:
-                write_body(f)
-                f.flush()
-                os.fsync(f.fileno())
+            # closefd=False: this method closes ``fd`` exactly once, in the
+            # ``finally`` below, whether or not ``fdopen`` itself succeeds.
+            try:
+                f = os.fdopen(fd, "w", encoding="utf-8", newline=newline, closefd=False)
+                try:
+                    write_body(f)
+                    f.flush()
+                    os.fsync(fd)
+                finally:
+                    f.close()
+            finally:
+                os.close(fd)
             if mode is not None and not hasattr(os, "fchmod"):
                 # No fchmod (Windows, Python < 3.13): apply the mode (e.g. the
                 # read-only attribute) once the content is written and closed.
@@ -381,13 +390,7 @@ class PinnedDir:
                 # widen the file to group/other.
                 os.chmod(self._target(tmp_name), mode & 0o600, **self._dir_kw())
         except BaseException:
-            try:
-                if f is not None:
-                    f.close()
-                else:
-                    os.close(fd)
-            finally:
-                self._discard(tmp_name)
+            self._discard(tmp_name)
             raise
         return tmp_name
 
@@ -403,8 +406,8 @@ class PinnedDir:
 
         ``mode`` forces the final permission bits (e.g. ``0o600``) and is set
         before any content is written. With ``mode=None`` a new file is created
-        owner-only (``0o600``) and an existing regular file keeps its permission
-        bits. A symlink planted at ``name`` is replaced, never followed.
+        owner-only (``0o600``) and an existing regular file keeps only its owner
+        read/write bits (e.g. ``0o640`` becomes ``0o600``). A symlink planted at ``name`` is replaced, never followed.
         """
         _check_name(name)
         final_mode = mode
