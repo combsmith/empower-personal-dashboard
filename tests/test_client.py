@@ -2238,12 +2238,27 @@ class TestLocalFileHandlingHardening(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             log_path = Path(tmpdir).resolve() / "debug.log"
+            # The parent directory is pinned by descriptor too (and descriptor
+            # numbers get reused), so check every descriptor opened, the log
+            # file's included, is closed.
+            real_open = os.open
+            opened = []
+            log_opens = []
+
+            def tracking_open(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                opened.append(fd)
+                if os.fspath(path).endswith("debug.log"):
+                    log_opens.append(fd)
+                return fd
+
             with patch("os.fchmod", side_effect=PermissionError("not owner")), patch(
-                "os.close", wraps=os.close
-            ) as close:
+                "os.open", side_effect=tracking_open
+            ), patch("os.close", wraps=os.close) as close:
                 with self.assertRaises(PermissionError):
                     _PrivateFileHandler(log_path, mode="a", encoding="utf-8")
-            close.assert_called_once()
+            self.assertEqual(len(log_opens), 1)
+            self.assertEqual(sorted(c.args[0] for c in close.call_args_list), sorted(opened))
 
     @unittest.skipUnless(hasattr(os, "symlink") and hasattr(os, "O_NOFOLLOW"), "requires O_NOFOLLOW")
     def test_private_file_handler_refuses_symlinked_log(self):
@@ -2259,6 +2274,80 @@ class TestLocalFileHandlingHardening(unittest.TestCase):
             with self.assertRaises(OSError):
                 _PrivateFileHandler(link, mode="a", encoding="utf-8")
             self.assertEqual(target.read_text(encoding="utf-8"), "UNTOUCHED")
+
+    def _log_parent_swap(self, victim: Path, outside: Path, moved: Path):
+        """Patch _safe_fs_path so the log's parent is swapped right after validation."""
+        from empower_personal_dashboard import client as client_mod
+
+        real_safe_fs_path = client_mod._safe_fs_path
+
+        def validate_then_swap(*args, **kwargs):
+            result = real_safe_fs_path(*args, **kwargs)
+            if kwargs.get("description") == "log file path":
+                os.rename(victim, moved)
+                victim.symlink_to(outside, target_is_directory=True)
+            return result
+
+        return patch.object(client_mod, "_safe_fs_path", side_effect=validate_then_swap)
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
+    def test_log_parent_swapped_after_validation_creates_nothing_outside(self):
+        # #167: the log's parents were created with mkdir(parents=True) on the
+        # validated pathname, so an ancestor swapped for a symlink in between
+        # had them created outside. The pin must refuse the symlinked component.
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                from empower_personal_dashboard import _safe_io
+
+                logger, restore = self._isolated_logger()
+                try:
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        root = Path(tmpdir).resolve()
+                        victim = root / "logs"
+                        victim.mkdir()
+                        outside = root / "outside"
+                        outside.mkdir()
+                        moved = root / "moved"
+                        with patch.object(_safe_io, "DIR_FD_SUPPORTED", _safe_io.DIR_FD_SUPPORTED and not fallback):
+                            with self._log_parent_swap(victim, outside, moved):
+                                with self.assertRaisesRegex(ValueError, "non-directory component"):
+                                    EmpowerDashboardClient(log_file=victim / "nested" / "debug.log", mock_mode=True)
+                        self.assertEqual(list(outside.iterdir()), [])
+                        self.assertEqual(list(moved.iterdir()), [])
+                        self.assertEqual(logger.handlers, [])
+                finally:
+                    restore()
+
+    def test_safe_fs_path_refuses_junctioned_ancestor_before_resolve(self):
+        # #167: ``is_symlink()`` misses Windows junctions; refuse them too.
+        from empower_personal_dashboard import _safe_io
+        from empower_personal_dashboard.client import _safe_fs_path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            junction = Path(tmpdir).resolve() / "junction"
+            junction.mkdir()
+            with patch.object(_safe_io, "_is_junction", side_effect=lambda p: Path(p) == junction):
+                with self.assertRaisesRegex(ValueError, "inside symlinked directory"):
+                    _safe_fs_path(junction / "debug.log", description="log file path")
+                with self.assertRaisesRegex(ValueError, "symlinked log file path"):
+                    _safe_fs_path(junction, description="log file path")
+
+    def test_log_file_parents_created_without_dir_fd_support(self):
+        from empower_personal_dashboard import _safe_io
+
+        logger, restore = self._isolated_logger()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                log_path = Path(tmpdir).resolve() / "a" / "b" / "debug.log"
+                with patch.object(_safe_io, "DIR_FD_SUPPORTED", False):
+                    client = EmpowerDashboardClient(log_file=log_path, mock_mode=True, debug=True)
+                    client._log_debug("synthetic fallback line")
+                for h in logger.handlers:
+                    h.flush()
+                    h.close()
+                self.assertIn("synthetic fallback line", log_path.read_text(encoding="utf-8"))
+        finally:
+            restore()
 
     def test_log_file_open_failure_leaves_logger_unconfigured(self):
         # If the log file cannot be opened (e.g. a symlink planted after the

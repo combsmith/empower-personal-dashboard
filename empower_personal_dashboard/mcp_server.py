@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from empower_personal_dashboard._safe_io import PinnedDir
+from empower_personal_dashboard._safe_io import PinnedDir, is_link_like_path
 from empower_personal_dashboard.cli import (
     format_currency,
     render_balances_markdown,
@@ -907,11 +907,19 @@ def create_mcp_server(
                 }
 
             raw_dest = Path(destination_dir).expanduser()
-            if raw_dest.is_symlink():
+            # Refuse a symlink or Windows junction (which ``is_symlink()`` misses)
+            # before ``resolve()`` silently follows it.
+            if is_link_like_path(raw_dest):
                 return {
                     "status": "error",
                     "error_code": "ACCESS_DENIED",
                     "message": f"destination_dir '{destination_dir}' cannot be a symlink.",
+                }
+            if any(is_link_like_path(parent) for parent in raw_dest.parents):
+                return {
+                    "status": "error",
+                    "error_code": "ACCESS_DENIED",
+                    "message": f"destination_dir '{destination_dir}' has symlinked parents.",
                 }
 
             export_root = Path(os.environ.get("EMPOWER_EXPORT_ROOT", "./data")).expanduser().resolve()
@@ -953,6 +961,44 @@ def create_mcp_server(
                         "message": f"Refusing to write to symlinked destination file '{target_file}'.",
                     }
                 return None
+
+            # Validate the mapping path before any export file is written.
+            if export_beancount and beancount_map_path:
+                raw_map = Path(beancount_map_path).expanduser()
+                if is_link_like_path(raw_map):
+                    return {
+                        "status": "error",
+                        "error_code": "ACCESS_DENIED",
+                        "message": f"beancount_map_path '{beancount_map_path}' cannot be a symlink.",
+                    }
+                if any(is_link_like_path(parent) for parent in raw_map.parents):
+                    return {
+                        "status": "error",
+                        "error_code": "ACCESS_DENIED",
+                        "message": f"beancount_map_path '{beancount_map_path}' has symlinked parents.",
+                    }
+                resolved_map = raw_map.resolve()
+                if resolved_map.suffix.lower() not in (".yaml", ".yml", ".json"):
+                    return {
+                        "status": "error",
+                        "error_code": "INVALID_ARGUMENT",
+                        "message": f"beancount_map_path '{beancount_map_path}' must have a .yaml, .yml, or .json extension.",
+                    }
+                allowed_roots = [
+                    export_root,
+                    Path.cwd().resolve(),
+                    Path.home().resolve(),
+                ]
+                is_allowed = any(resolved_map.is_relative_to(root) for root in allowed_roots)
+                if not is_allowed:
+                    return {
+                        "status": "error",
+                        "error_code": "ACCESS_DENIED",
+                        "message": (
+                            f"beancount_map_path '{beancount_map_path}' resolves to '{resolved_map}' "
+                            f"which is outside approved configuration directories."
+                        ),
+                    }
 
             do_balances = scope_clean in ("all", "balances")
             do_holdings = scope_clean in ("all", "holdings")
@@ -1030,37 +1076,6 @@ def create_mcp_server(
             if export_beancount:
                 from empower_personal_dashboard.beancount import BeancountGenerator, BeancountMapper
 
-                if beancount_map_path:
-                    raw_map = Path(beancount_map_path).expanduser()
-                    if raw_map.is_symlink():
-                        return {
-                            "status": "error",
-                            "error_code": "ACCESS_DENIED",
-                            "message": f"beancount_map_path '{beancount_map_path}' cannot be a symlink.",
-                        }
-                    resolved_map = raw_map.resolve()
-                    if resolved_map.suffix.lower() not in (".yaml", ".yml", ".json"):
-                        return {
-                            "status": "error",
-                            "error_code": "INVALID_ARGUMENT",
-                            "message": f"beancount_map_path '{beancount_map_path}' must have a .yaml, .yml, or .json extension.",
-                        }
-                    allowed_roots = [
-                        export_root,
-                        Path.cwd().resolve(),
-                        Path.home().resolve(),
-                    ]
-                    is_allowed = any(resolved_map.is_relative_to(root) for root in allowed_roots)
-                    if not is_allowed:
-                        return {
-                            "status": "error",
-                            "error_code": "ACCESS_DENIED",
-                            "message": (
-                                f"beancount_map_path '{beancount_map_path}' resolves to '{resolved_map}' "
-                                f"which is outside approved configuration directories."
-                            ),
-                        }
-
                 if balances is None:
                     try:
                         balances = _fetch_balances_cached()
@@ -1081,11 +1096,16 @@ def create_mcp_server(
                     if bean_err:
                         return bean_err
 
+                # Pin ledger/ relative to the already-pinned export directory:
+                # the generator still refuses a destination already swapped for
+                # a symlink, and a swap after that check cannot redirect the
+                # ledger outside the authorized root (#167).
                 b_files = b_gen.export_modular_ledger(
                     destination_dir=ledger_dir,
                     balances=balances,
                     holdings=holdings,
                     transactions=tx_data,
+                    parent_dir=dest_dir,
                 )
                 for bf in b_files:
                     files_created.append({"file": str(bf), "format": "beancount", "records": None})

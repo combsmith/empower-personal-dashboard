@@ -1809,8 +1809,72 @@ class TestExportDataDirectoryPinning(unittest.TestCase):
                     )
 
             self.assertEqual(payload["status"], "error", payload)
+            self.assertEqual(payload["error_code"], "EXPORT_ERROR", payload)
+            self.assertIn("inside symlinked directory", payload["message"])
             self.assertEqual(list(attacker_dir.iterdir()), [])
             self.assertEqual([p.name for p in moved["dir"].iterdir()], ["empower_balances.json"])
+
+    def _export_with_ledger_swap(self, victim_dir: Path, attacker_dir: Path, export_root: Path, moved: dict):
+        """Run a beancount export that swaps the destination during ledger generation."""
+        from empower_personal_dashboard.beancount import BeancountGenerator
+
+        real_generate = BeancountGenerator.generate_accounts_bean
+
+        def swap_then_generate(gen_self, *args, **kwargs):
+            if "dir" not in moved:
+                moved["dir"] = self._swap_dir_for_symlink(victim_dir, attacker_dir)
+            return real_generate(gen_self, *args, **kwargs)
+
+        with patch.dict(os.environ, {"EMPOWER_EXPORT_ROOT": str(export_root)}):
+            with patch("empower_personal_dashboard.mcp_server.FastMCP", FastMCP or _FakeFastMCP):
+                with patch.object(BeancountGenerator, "generate_accounts_bean", swap_then_generate):
+                    server = create_mcp_server(client=EmpowerDashboardClient(mock_mode=True))
+                    return self._run_export(
+                        server,
+                        {
+                            "destination_dir": str(victim_dir),
+                            "scope": "balances",
+                            "export_csv": False,
+                            "export_beancount": True,
+                        },
+                    )
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
+    def test_beancount_ledger_pinned_when_destination_swapped_after_check(self) -> None:
+        # #167: a swap after the ledger path check (here, during generation)
+        # must not redirect the ledger: ledger/ is pinned relative to the
+        # already-pinned export directory, or (without dir_fd) refused.
+        from empower_personal_dashboard import _safe_io
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir).resolve()
+                    export_root = root / "exports"
+                    victim_dir = export_root / "run"
+                    victim_dir.mkdir(parents=True)
+                    attacker_dir = root / "outside"
+                    attacker_dir.mkdir()
+                    moved: dict = {}
+                    use_fd = _safe_io.DIR_FD_SUPPORTED and not fallback
+                    with patch.object(_safe_io, "DIR_FD_SUPPORTED", use_fd):
+                        payload = self._export_with_ledger_swap(victim_dir, attacker_dir, export_root, moved)
+
+                    self.assertEqual(list(attacker_dir.iterdir()), [])
+                    pinned = moved["dir"]
+                    if use_fd:
+                        self.assertEqual(payload["status"], "success", payload)
+                        self.assertEqual(sorted(p.name for p in pinned.iterdir()), ["empower_balances.json", "ledger"])
+                        self.assertEqual(
+                            sorted(p.name for p in (pinned / "ledger").iterdir()),
+                            ["accounts.bean", "balances.bean", "holdings.bean", "main.bean", "prices.bean",
+                             "transactions.bean"],
+                        )
+                    else:
+                        self.assertEqual(payload["status"], "error", payload)
+                        self.assertEqual(payload["error_code"], "EXPORT_ERROR", payload)
+                        self.assertIn("changed since it was pinned", payload["message"])
+                        self.assertEqual([p.name for p in pinned.iterdir()], ["empower_balances.json"])
 
     def test_export_writes_preserve_existing_file_mode(self) -> None:
         # Atomic replacement must not widen (or reset) an existing export's mode.
