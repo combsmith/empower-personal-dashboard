@@ -337,6 +337,31 @@ class TestPinnedDir(unittest.TestCase):
                 d.write_temp("a.txt", explode)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_write_temp_fchmod_failure_closes_descriptor_and_removes_temp(self) -> None:
+        closed = []
+        real_close = os.close
+        opened = []
+        real_open = os.open
+
+        def tracking_open(*a, **k):
+            fd = real_open(*a, **k)
+            opened.append(fd)
+            return fd
+
+        def tracking_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        with PinnedDir(self.root) as d:
+            with patch.object(_safe_io.os, "fchmod", side_effect=PermissionError("nope"), create=True):
+                with patch.object(_safe_io.os, "open", side_effect=tracking_open):
+                    with patch.object(_safe_io.os, "close", side_effect=tracking_close):
+                        with self.assertRaises(PermissionError):
+                            d.write_temp("a.txt", lambda f: f.write("x"), mode=0o600)
+        self.assertTrue(opened)
+        self.assertIn(opened[0], closed)
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_write_temp_invalid_newline_keeps_original_error(self) -> None:
         # fdopen failing must neither mask the ValueError with EBADF nor leak the temp file.
         with PinnedDir(self.root) as d:

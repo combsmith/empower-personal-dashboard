@@ -369,11 +369,11 @@ class PinnedDir:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
         fd = os.open(self._target(tmp_name), flags, 0o600, **self._dir_kw())
         try:
-            if mode is not None and hasattr(os, "fchmod"):
-                os.fchmod(fd, mode)
             # closefd=False: this method closes ``fd`` exactly once, in the
-            # ``finally`` below, whether or not ``fdopen`` itself succeeds.
+            # ``finally`` below, whether or not ``fchmod`` or ``fdopen`` fails.
             try:
+                if mode is not None and hasattr(os, "fchmod"):
+                    os.fchmod(fd, mode)
                 f = os.fdopen(fd, "w", encoding="utf-8", newline=newline, closefd=False)
                 try:
                     write_body(f)
