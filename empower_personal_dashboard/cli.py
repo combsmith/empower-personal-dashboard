@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Union
 
+from ._safe_io import is_link_like_path
 from .client import (
     DEFAULT_BASE_URL,
     DEFAULT_SESSION_FILE,
@@ -905,12 +906,12 @@ def _resolve_requested_datasets(args):
 
 
 def _safe_output_path(path: Path) -> Path:
-    """Resolve a user-supplied output path and refuse symlinked targets."""
+    """Resolve a user-supplied output path and refuse symlinked (or junctioned) targets."""
     expanded = Path(os.path.expanduser(str(path)))
-    if expanded.is_symlink():
+    if is_link_like_path(expanded):
         raise ValueError(f"Refusing to write to symlinked path: {path}")
     for parent in expanded.parents:
-        if parent.is_symlink():
+        if is_link_like_path(parent):
             raise ValueError(f"Refusing to write to path inside symlinked directory: {path}")
     return expanded.resolve()
 
@@ -1229,9 +1230,9 @@ def _read_existing_transaction_records(path):
     expanded = Path(os.path.expanduser(str(path)))
     if not expanded.exists():
         return []
-    if expanded.is_symlink():
+    if is_link_like_path(expanded):
         raise _ArchiveReadError(f"Refusing to read from symlinked path: {path}")
-    if any(parent.is_symlink() for parent in expanded.parents):
+    if any(is_link_like_path(parent) for parent in expanded.parents):
         raise _ArchiveReadError(f"Refusing to read from path inside symlinked directory: {path}")
     p = expanded.resolve()
     try:
