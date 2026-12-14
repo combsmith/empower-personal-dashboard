@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-POINTER = b"@AGENTS.md\n"
+POINTER = "@AGENTS.md\n"
 AGENTS_MAX_BYTES = 16 * 1024
 COPILOT_MAX_BYTES = 2 * 1024
 DOC_LINK = re.compile(r"\]\((docs/[^)#\s]+\.md)\)")
@@ -24,16 +24,16 @@ DOC_LINK = re.compile(r"\]\((docs/[^)#\s]+\.md)\)")
 
 class AgentPointerFileTests(unittest.TestCase):
     def test_claude_md_is_exact_pointer(self):
-        self.assertEqual((REPO_ROOT / "CLAUDE.md").read_bytes(), POINTER)
+        self.assertEqual((REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8"), POINTER)
 
     def test_gemini_md_is_exact_pointer(self):
-        self.assertEqual((REPO_ROOT / "GEMINI.md").read_bytes(), POINTER)
+        self.assertEqual((REPO_ROOT / "GEMINI.md").read_text(encoding="utf-8"), POINTER)
 
     def test_copilot_instructions_is_short_agents_pointer(self):
-        data = (REPO_ROOT / ".github" / "copilot-instructions.md").read_bytes()
-        self.assertLess(len(data), COPILOT_MAX_BYTES)
-        self.assertIn(b"(../AGENTS.md)", data)
-        self.assertIn(b"Do not add rules to this file.", data)
+        text = (REPO_ROOT / ".github" / "copilot-instructions.md").read_text(encoding="utf-8")
+        self.assertLess(len(text.encode("utf-8")), COPILOT_MAX_BYTES)
+        self.assertIn("(../AGENTS.md)", text)
+        self.assertIn("Do not add rules to this file.", text)
 
     def test_agents_md_stays_under_size_limit(self):
         self.assertLess((REPO_ROOT / "AGENTS.md").stat().st_size, AGENTS_MAX_BYTES)

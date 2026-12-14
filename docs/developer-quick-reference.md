@@ -55,7 +55,7 @@ python3 -m empower_personal_dashboard.mcp_server --sandbox
 
 - **Runtime:** Python 3.9, 3.10, 3.11, 3.12, 3.13
 - **Core Library:** `requests>=2.28.0` (zero heavyweight framework dependencies for the core client)
-- **MCP Server:** FastMCP via `mcp>=1.2.0` (Python 3.10+)
+- **MCP Server:** FastMCP via `mcp>=1.23.0` (Python 3.10+)
 - **API Specification:** OpenAPI 3.1.0 (`docs/openapi.yaml`) linted via Redocly CLI
 - **Testing:** `unittest`, `unittest.mock`, `jsonschema>=4.20.0`, `coverage>=7.0`
 - **Packaging:** PEP 621 build system via `setuptools>=68.0`, `build`, `twine`
