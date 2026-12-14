@@ -483,7 +483,7 @@ python3 -m compileall empower_personal_dashboard tests
 
 - **[CONTRIBUTING.md](https://github.com/combsmith/.github/blob/main/CONTRIBUTING.md)**: Guidelines for opening issues, reporting API changes, coding conventions, pull request workflows, and contributor licensing.
 - **[AGENTS.md](AGENTS.md)**: Canonical development standards, Test-Driven Development (TDD) rules, and security guidelines for AI coding agents (extending [`combsmith/.github/AGENTS.md`](https://github.com/combsmith/.github/blob/main/AGENTS.md)).
-- **[CLAUDE.md](CLAUDE.md)**: Agent instructions for Claude Code.
+- **[CLAUDE.md](CLAUDE.md)** and **[GEMINI.md](GEMINI.md)**: One-line `@AGENTS.md` pointers, so Claude Code and Gemini CLI read the same instructions as every other agent.
 
 ---
 

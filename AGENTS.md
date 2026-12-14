@@ -7,6 +7,14 @@ It follows the [AGENTS.md convention](https://agents.md/) and extends the organi
 > [`combsmith/.github/AGENTS.md`](https://github.com/combsmith/.github/blob/main/AGENTS.md).
 > Read that file for cross-cutting standards on Test-Driven Development (TDD), git workflows, commit conventions, and push protection.
 
+### Agent Instruction Files & Topic Docs
+
+This file is the single source of agent instructions. `CLAUDE.md` and `GEMINI.md` are exactly the one line `@AGENTS.md`, and `.github/copilot-instructions.md` is the org pointer file. Do not add rules to them; put rules here or in a topic doc under `docs/`.
+
+- Read [docs/developer-quick-reference.md](docs/developer-quick-reference.md) before running local commands, navigating the package modules, or setting environment variables.
+- Read [docs/claude-code-settings.md](docs/claude-code-settings.md) before changing `.claude/settings.json` or enabling a connector.
+- Read [docs/mutation-triage.md](docs/mutation-triage.md) before triaging surviving mutants or changing mutation thresholds.
+
 ---
 
 ## 1. Project Overview & Architecture
