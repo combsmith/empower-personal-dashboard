@@ -49,6 +49,7 @@ concurrency:
 
 jobs:
   codeql:
+    name: CodeQL
     permissions:
       actions: read
       contents: read
