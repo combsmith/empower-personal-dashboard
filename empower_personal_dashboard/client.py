@@ -1,20 +1,24 @@
 """
 client.py — Client for Empower Personal Dashboard (formerly Personal Capital) API.
 
-Web Dashboard: https://home.personalcapital.com
-Migrated API:  https://pc-api.empower-retirement.com
+Default API:   https://pc-api.empower-retirement.com
+Legacy API:    https://home.personalcapital.com (retired; kept for old sessions)
+Unified Auth:  https://ira.empower-retirement.com
 """
 
 import json
 import logging
 import os
 import re
+import secrets
+import shlex
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 
@@ -34,13 +38,16 @@ from .models import (
 )
 from .sanitizers import clean_api_text
 
-DEFAULT_BASE_URL = "https://home.personalcapital.com"
+LEGACY_BASE_URL = "https://home.personalcapital.com"
 MIGRATED_BASE_URL = "https://pc-api.empower-retirement.com"
-# Origins a saved session file may restore. The session file is less trusted
-# than the CLI/constructor configuration, so it may only select one of the known
-# Empower hosts (legacy, or the Code 920 migration target) and can never point
-# the password POST at an arbitrary origin (#138).
-_SESSION_RESTORABLE_BASE_URLS = frozenset({DEFAULT_BASE_URL, MIGRATED_BASE_URL})
+DEFAULT_BASE_URL = MIGRATED_BASE_URL
+UNIFIED_AUTH_BASE_URL = "https://ira.empower-retirement.com"
+# Origins a saved session file or cURL import may restore. Both the legacy and
+# unified Empower hosts remain allowed so old session files still load (#138, #211).
+_SESSION_RESTORABLE_BASE_URLS = frozenset({LEGACY_BASE_URL, MIGRATED_BASE_URL})
+_TRUSTED_TOKEN_HOSTS = frozenset({"pc-api.empower-retirement.com", "home.personalcapital.com"})
+# Device-recognition cookies that /page/login/goHome may emit as empty values.
+_PRESERVED_AUTH_COOKIES = frozenset({"REMEMBER_ME_COOKIE", "PMData"})
 DEFAULT_SESSION_FILE = Path.home() / ".empower_personal_dashboard_session.json"
 CSRF_REGEX = re.compile(r"window\.csrf\s*=\s*['\"]([^'\"]+)['\"]")
 
@@ -48,7 +55,7 @@ DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/128.0.0.0 Safari/537.36"
+        "Chrome/136.0.0.0 Safari/537.36"
     ),
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
@@ -210,6 +217,8 @@ class EmpowerDashboardClient:
         self._reauth_count: int = 0
         self.session = requests.Session()
         self.csrf: str = ""
+        self.device_fingerprint: str = ""
+        self._auth_flow: str = "legacy"
         self.username: Optional[str] = (
             clean_api_text(username)
             if username
@@ -280,7 +289,19 @@ class EmpowerDashboardClient:
         if isinstance(data, dict):
             sanitized = {}
             for k, v in data.items():
-                if k.lower() in ("passwd", "password", "code", "pin", "token", "secret", "cvv"):
+                if k.lower() in (
+                    "passwd",
+                    "password",
+                    "code",
+                    "pin",
+                    "token",
+                    "idtoken",
+                    "accesstoken",
+                    "refreshtoken",
+                    "samltoken",
+                    "secret",
+                    "cvv",
+                ):
                     sanitized[k] = "***REDACTED***"
                 elif isinstance(v, (dict, list)):
                     sanitized[k] = self._sanitize_payload(v)
@@ -291,33 +312,48 @@ class EmpowerDashboardClient:
             return [self._sanitize_payload(i) for i in data]
         return data
 
-    def _get_csrf_from_homepage(self) -> Optional[str]:
+    def _merge_bootstrap_cookies(self, scrape_cookies: Any) -> None:
+        """Copy non-empty bootstrap cookies without clobbering saved device cookies."""
+        existing_preserved: Set[Tuple[str, str, str]] = {
+            (c.name, c.domain, c.path)
+            for c in self.session.cookies
+            if c.name in _PRESERVED_AUTH_COOKIES and c.value
+        }
+        for cookie in scrape_cookies:
+            if not getattr(cookie, "value", ""):
+                continue
+            key = (cookie.name, cookie.domain, cookie.path)
+            if key in existing_preserved:
+                continue
+            self.session.cookies.set_cookie(cookie)
+
+    def _get_csrf_from_homepage(self, *, merge_cookies: bool = False) -> Optional[str]:
         """Fetch homepage and extract initial CSRF token from window.csrf.
 
-        On authenticated clients (carrying cookies), the request uses an isolated,
-        throwaway ``requests.Session`` to avoid clobbering the active authenticated
-        ``JSESSIONID`` with the unauthenticated one emitted by the login landing
-        page (issue #53). On first-time logins (no cookies), the request uses
-        ``self.session`` to preserve any session cookie Empower issues, which may
-        be required for the subsequent login POST. Only the CSRF token is scraped
-        and returned; ``self.session.cookies`` is left untouched on authenticated
-        clients.
+        When ``self.session.cookies`` is populated, the request runs inside an
+        isolated ``requests.Session`` so the landing page cannot clobber an active
+        authenticated ``JSESSIONID`` (issue #53). Auth bootstrap callers pass
+        ``merge_cookies=True`` so fresh non-empty bootstrap cookies (``JSESSIONID``,
+        ``AWSALB``, ``__cflb``, ``__cf_bm``) stay bound to the scraped CSRF token
+        without letting empty ``REMEMBER_ME_COOKIE=`` headers wipe saved device
+        cookies (#243).
         """
         url = f"{self.base_url}/page/login/goHome" if "empower-retirement" in self.base_url else self.base_url
         self._log_debug(f"Fetching homepage CSRF from {url}...")
         try:
-            # Use a throwaway session only if the client already carries cookies
-            # (authenticated case), to avoid clobbering with unauthenticated JSESSIONID.
-            # For fresh logins, use self.session to preserve the homepage's session
-            # cookie, which may be required for the login POST (issue #53 mitigation).
+            scrape_cookies = None
             if self.session.cookies:
                 with requests.Session() as scrape_session:
                     r = scrape_session.get(url, headers=DEFAULT_HEADERS, timeout=self.timeout)
+                    if merge_cookies:
+                        scrape_cookies = list(scrape_session.cookies)
             else:
                 r = self.session.get(url, headers=DEFAULT_HEADERS, timeout=self.timeout)
 
             m = CSRF_REGEX.search(r.text)
             if m:
+                if scrape_cookies is not None:
+                    self._merge_bootstrap_cookies(scrape_cookies)
                 token = m.group(1)
                 self._log_debug(f"Scraped initial CSRF token from {self.base_url}: {token}")
                 return token
@@ -325,14 +361,83 @@ class EmpowerDashboardClient:
             self._log_debug(f"Failed to extract CSRF from {url}: {e}")
         return None
 
+    def _post_headers(self, *, json_body: bool = False, csrf: Optional[str] = None) -> Dict[str, str]:
+        """Build same-origin POST headers matching the active API base URL."""
+        headers = DEFAULT_HEADERS.copy()
+        headers["Origin"] = self.base_url
+        headers["Referer"] = (
+            f"{self.base_url}/page/login/goHome"
+            if "empower-retirement" in self.base_url
+            else f"{self.base_url}/"
+        )
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        active_csrf = self.csrf if csrf is None else csrf
+        if active_csrf:
+            headers["X-CSRF"] = active_csrf
+        return headers
+
+    def _format_http_error(self, resp: requests.Response, endpoint_label: str = "") -> str:
+        """Return a concise, sanitized summary for non-200 HTTP responses."""
+        parts = [f"HTTP {resp.status_code}"]
+        raw_headers = getattr(resp, "headers", None) or {}
+        if not isinstance(raw_headers, dict):
+            raw_headers = dict(raw_headers) if hasattr(raw_headers, "items") else {}
+        location = raw_headers.get("Location") or raw_headers.get("location")
+        if isinstance(location, str) and location.strip():
+            parsed = urlsplit(location.strip())
+            clean_host = parsed.netloc.rsplit("@", 1)[-1]
+            clean_loc = f"{parsed.scheme}://{clean_host}{parsed.path}" if parsed.scheme else parsed.path
+            parts.append(f"location={clean_api_text(clean_loc)[:120]}")
+        content_type = raw_headers.get("Content-Type") or raw_headers.get("content-type")
+        if isinstance(content_type, str) and content_type.strip():
+            media_type = content_type.split(";", 1)[0].strip()
+            if media_type:
+                parts.append(f"content-type={clean_api_text(media_type)[:60]}")
+        body_text = resp.text if isinstance(getattr(resp, "text", None), str) else ""
+        lower_body = body_text[:2048].lower()
+        if any(marker in lower_body for marker in ("attention required!", "just a moment...", "cf-browser-verification", "cloudflare")):
+            parts.append("reason=Cloudflare/WAF challenge or block")
+        else:
+            reason = self._extract_json_error_summary(resp)
+            if reason:
+                parts.append(f"reason={reason}")
+        if endpoint_label:
+            parts.append(f"endpoint={endpoint_label}")
+        return ", ".join(parts)
+
+    @staticmethod
+    def _extract_json_error_summary(resp: requests.Response) -> str:
+        """Extract a short sanitized error code/message from a JSON error body."""
+        try:
+            data = resp.json()
+        except Exception:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        err = data.get("error")
+        if isinstance(err, dict):
+            code = clean_api_text(str(err.get("code") or ""))[:40]
+            msg = clean_api_text(str(err.get("message") or ""))[:80]
+            if code and msg:
+                return f"{code}: {msg}"
+            return code or msg
+        sp_header = data.get("spHeader")
+        if isinstance(sp_header, dict):
+            errors = sp_header.get("errors")
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                code = clean_api_text(str(errors[0].get("code") or ""))[:40]
+                msg = clean_api_text(str(errors[0].get("message") or ""))[:80]
+                if code and msg:
+                    return f"{code}: {msg}"
+                return code or msg
+        return ""
+
     def post(self, endpoint: str, data: Optional[Dict[str, Any]] = None) -> requests.Response:
         """Execute raw HTTP POST against the API."""
         url = f"{self.api_endpoint}{endpoint}"
         payload = data or {}
-
-        headers = DEFAULT_HEADERS.copy()
-        if self.csrf:
-            headers["X-CSRF"] = self.csrf
+        headers = self._post_headers()
 
         self._log_debug(f"HTTP POST {url}\n{json.dumps({'data': self._sanitize_payload(payload), 'headers': headers}, indent=2)}")
 
@@ -344,6 +449,27 @@ class EmpowerDashboardClient:
         except Exception:
             self._log_debug(f"HTTP {resp.status_code} Non-JSON Response from {endpoint}: {resp.text[:300]}")
 
+        return resp
+
+    def _post_json(
+        self,
+        endpoint: str,
+        payload: Dict[str, Any],
+        *,
+        csrf: Optional[str] = None,
+    ) -> requests.Response:
+        """Execute a JSON HTTP POST against the active API endpoint."""
+        url = f"{self.api_endpoint}{endpoint}"
+        headers = self._post_headers(json_body=True, csrf=csrf)
+        self._log_debug(
+            f"HTTP POST {url}\n{json.dumps({'json': self._sanitize_payload(payload), 'headers': headers}, indent=2)}"
+        )
+        resp = self.session.post(url, json=payload, headers=headers, timeout=self.timeout)
+        try:
+            json_preview = json.dumps(self._sanitize_payload(resp.json()), indent=2)
+            self._log_debug(f"HTTP {resp.status_code} Response from {endpoint}\n{json_preview}")
+        except Exception:
+            self._log_debug(f"HTTP {resp.status_code} Non-JSON Response from {endpoint}: {resp.text[:300]}")
         return resp
 
     def fetch(self, endpoint: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -470,7 +596,7 @@ class EmpowerDashboardClient:
                 },
             }
 
-        initial_csrf = self._get_csrf_from_homepage()
+        initial_csrf = self._get_csrf_from_homepage(merge_cookies=True)
         if not initial_csrf:
             initial_csrf = "default-csrf-token"
 
@@ -490,7 +616,10 @@ class EmpowerDashboardClient:
         except requests.RequestException as e:
             raise LoginFailedException(f"Failed to reach login endpoint: {e}") from e
         if resp.status_code != 200:
-            raise LoginFailedException(f"Failed to reach login endpoint (HTTP {resp.status_code})")
+            raise LoginFailedException(
+                f"Failed to reach login endpoint ({self._format_http_error(resp, '/login/identifyUser')})",
+                status_code=resp.status_code,
+            )
 
         try:
             res_json = resp.json()
@@ -506,7 +635,7 @@ class EmpowerDashboardClient:
                     self._log_debug(f"Account migrated detected. Re-routing base endpoint to {MIGRATED_BASE_URL}...")
                     self.base_url = MIGRATED_BASE_URL
                     self.api_endpoint = f"{self.base_url}/api"
-                    new_csrf = self._get_csrf_from_homepage() or initial_csrf
+                    new_csrf = self._get_csrf_from_homepage(merge_cookies=True) or initial_csrf
                     payload["csrf"] = new_csrf
                     try:
                         resp = self.post("/login/identifyUser", payload)
@@ -536,11 +665,182 @@ class EmpowerDashboardClient:
         self.available_challenge_methods = sp_data.get("allCredentials", []) or sp_data.get("challengeMethods", [])
         return res_json
 
-    def login(self, username: str, password: Optional[str] = None) -> Dict[str, Any]:
+    def _ensure_device_fingerprint(self) -> str:
+        """Return the stable per-install 32-hex device fingerprint, creating one if unset."""
+        if not self.device_fingerprint:
+            self.device_fingerprint = secrets.token_hex(16)
+        return self.device_fingerprint
+
+    @staticmethod
+    def _resolve_redwood_token_endpoint(destination_url: Any) -> str:
+        """Validate a MultiAuth destinationUrl without letting it redirect tokens off-host."""
+        default_ep = "/credential/authenticateToken"
+        if not isinstance(destination_url, str) or not destination_url.strip():
+            return default_ep
+        parsed = urlsplit(destination_url.strip())
+        if parsed.scheme and parsed.scheme.lower() != "https":
+            return default_ep
+        if parsed.hostname and parsed.hostname.lower() not in _TRUSTED_TOKEN_HOSTS:
+            return default_ep
+        if parsed.path in ("/api/credential/authenticateToken", "/credential/authenticateToken"):
+            return "/credential/authenticateToken"
+        return default_ep
+
+    def _authenticate_multiauth_empower(self, auth_json: Dict[str, Any], fp_payload: Dict[str, Any]) -> None:
+        """Probe the unified EMPOWER token exchange host and guide browser import when MFA is required."""
+        ira_url = f"{UNIFIED_AUTH_BASE_URL}/participant-web-services/rest/nonauth/authenticateToken"
+        headers = DEFAULT_HEADERS.copy()
+        headers["Origin"] = UNIFIED_AUTH_BASE_URL
+        headers["Referer"] = f"{UNIFIED_AUTH_BASE_URL}/participant/"
+        headers["Content-Type"] = "application/json"
+        payload = dict(fp_payload)
+        payload.update(
+            {
+                "idToken": auth_json["idToken"],
+                "flowName": "mfa",
+                "accu": auth_json.get("accuCode") or "MYERIRA",
+                "requestSrc": "empower_browser",
+                "authProvider": "EMPOWER",
+            }
+        )
+        try:
+            resp = self.session.post(ira_url, json=payload, headers=headers, timeout=self.timeout)
+        except requests.RequestException as e:
+            raise LoginFailedException(f"Failed to reach unified login endpoint: {e}") from e
+        if resp.status_code != 200:
+            raise LoginFailedException(
+                f"Failed to reach unified login endpoint ({self._format_http_error(resp, '/participant-web-services/rest/nonauth/authenticateToken')})",
+                status_code=resp.status_code,
+            )
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise LoginFailedException(f"Malformed response from unified login endpoint: {e}") from e
+        state = str(data.get("state") or "") if isinstance(data, dict) else ""
+        if state in ("ACTIVATION_CODE_INFO", "TOTP_CHECK_DEVICE"):
+            raise RequireTwoFactorException(
+                "Empower unified login (authProvider=EMPOWER) requires interactive MFA in a browser. "
+                "Sign in at https://www.empower.com/ and import the session with 'empower --import-curl <file>'."
+            )
+        raise LoginFailedException(
+            f"Unified Empower login (authProvider=EMPOWER) returned state={state!r} without a Personal Dashboard "
+            "session; sign in in a browser and import the session with 'empower --import-curl <file>'."
+        )
+
+    def _authenticate_multiauth(self, username: str, password: str) -> Dict[str, Any]:
+        """Authenticate via Empower's current MultiAuth endpoint (/api/auth/multiauth/noauth/authenticate)."""
+        bootstrap_csrf = self._get_csrf_from_homepage(merge_cookies=True) or ""
+        fp_payload: Dict[str, Any] = {
+            "deviceFingerPrint": self._ensure_device_fingerprint(),
+            "userAgent": DEFAULT_HEADERS["User-Agent"],
+            "language": "en-US",
+            "hasLiedLanguages": False,
+            "hasLiedResolution": False,
+            "hasLiedOs": False,
+            "hasLiedBrowser": False,
+        }
+        auth_payload = dict(fp_payload)
+        auth_payload.update(
+            {
+                "userName": username,
+                "password": password,
+                "flowName": "mfa",
+                "accu": "MYERIRA",
+                "requestSrc": "empower_browser",
+            }
+        )
+        try:
+            auth_resp = self._post_json(
+                "/auth/multiauth/noauth/authenticate",
+                auth_payload,
+                csrf=bootstrap_csrf,
+            )
+        except requests.RequestException as e:
+            raise LoginFailedException(f"Failed to reach login endpoint: {e}") from e
+
+        if auth_resp.status_code == 401:
+            reason = self._extract_json_error_summary(auth_resp) or "Invalid credentials"
+            raise LoginFailedException(f"Authentication failed: {reason}", status_code=401)
+        if auth_resp.status_code != 200:
+            raise LoginFailedException(
+                f"Failed to reach login endpoint ({self._format_http_error(auth_resp, '/auth/multiauth/noauth/authenticate')})",
+                status_code=auth_resp.status_code,
+            )
+
+        try:
+            auth_json = auth_resp.json()
+        except ValueError as e:
+            raise LoginFailedException(f"Malformed response from login endpoint: {e}") from e
+        if not isinstance(auth_json, dict) or auth_json.get("success") is not True or not isinstance(auth_json.get("idToken"), str) or not auth_json["idToken"]:
+            reason = self._extract_json_error_summary(auth_resp) or "MultiAuth sign-in rejected"
+            raise LoginFailedException(f"Authentication failed: {reason}")
+
+        auth_provider = str(auth_json.get("authProvider") or "").upper()
+        if auth_provider == "EMPOWER":
+            self._authenticate_multiauth_empower(auth_json, fp_payload)
+
+        token_endpoint = self._resolve_redwood_token_endpoint(auth_json.get("destinationUrl"))
+        try:
+            tok_resp = self.post(token_endpoint, {"idToken": auth_json["idToken"], "apiClient": "WEB"})
+        except requests.RequestException as e:
+            raise LoginFailedException(f"Failed to reach token exchange endpoint: {e}") from e
+        if tok_resp.status_code != 200:
+            raise LoginFailedException(
+                f"Failed to reach token exchange endpoint ({self._format_http_error(tok_resp, token_endpoint)})",
+                status_code=tok_resp.status_code,
+            )
+        try:
+            res_json = tok_resp.json()
+        except ValueError as e:
+            raise LoginFailedException(f"Malformed response from token exchange endpoint: {e}") from e
+        sp_header, sp_data = self._validate_login_response(res_json, "token exchange endpoint")
+
+        if sp_header.get("csrf"):
+            self.csrf = sp_header["csrf"]
+        raw_user = sp_header.get("username") or username
+        self.username = clean_api_text(raw_user) if raw_user else None
+
+        auth_level = sp_header.get("authLevel", "")
+        if sp_header.get("success", False) and auth_level == "SESSION_AUTHENTICATED":
+            self._auth_flow = "multiauth"
+            return res_json
+
+        errors = sp_header.get("errors", [])
+        auth_required = isinstance(errors, list) and any(
+            isinstance(err, dict)
+            and (err.get("code") == 200 or "authorization required" in str(err.get("message", "")).lower())
+            for err in errors
+        )
+        if self.csrf and (auth_required or (sp_header.get("success", False) and auth_level not in ("", "NONE"))):
+            self._auth_flow = "multiauth"
+            self.available_challenge_methods = sp_data.get("allCredentials", []) or sp_data.get("challengeMethods", [])
+            raise RequireTwoFactorException(
+                "Two-factor authentication required for this device.",
+                available_methods=self.available_challenge_methods,
+            )
+
+        err_msg = "Token exchange failed"
+        err_code = None
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            err_msg = errors[0].get("message", err_msg)
+            err_code = errors[0].get("code")
+        raise LoginFailedException(f"Authentication failed: {err_msg}", error_code=err_code)
+
+    def login(self, username: str, password: Optional[str] = None, *, auth_flow: str = "auto") -> Dict[str, Any]:
         """
         Authenticate user with username and password, or initiate 2FA.
-        Skips 2FA challenge when the device is recognized (USER_REMEMBERED).
+        Uses Empower's MultiAuth endpoint on ``pc-api.empower-retirement.com`` when
+        a password is provided, and falls back to the legacy ``identifyUser`` path
+        for passwordless probes, legacy hosts, or ``auth_flow="legacy"``.
         """
+        use_multiauth = (
+            not self.mock_mode
+            and bool(password)
+            and (auth_flow == "multiauth" or (auth_flow == "auto" and self.base_url.rstrip("/") == MIGRATED_BASE_URL))
+        )
+        if use_multiauth:
+            return self._authenticate_multiauth(username, password or "")
+
         res_json = self.identify_user(username)
         sp_header = res_json.get("spHeader", {})
         auth_level = sp_header.get("authLevel", "")
@@ -564,11 +864,12 @@ class EmpowerDashboardClient:
         if self.mock_mode:
             return {"spHeader": {"success": True, "csrf": "mock-csrf-challenge"}}
 
+        is_multiauth = self._auth_flow == "multiauth"
         if mode_upper in ("SMS", "PHONE"):
-            endpoint = "/credential/challengeSms"
+            endpoint = "/credential/challengeSmsFreemium" if is_multiauth else "/credential/challengeSms"
             challenge_type = "challengeSMS"
         else:
-            endpoint = "/credential/challengeEmail"
+            endpoint = "/credential/challengeEmailFreemium" if is_multiauth else "/credential/challengeEmail"
             challenge_type = "challengeEmail"
 
         payload = {
@@ -609,16 +910,21 @@ class EmpowerDashboardClient:
             self.csrf = "mock-csrf-authed"
             return {"spHeader": {"success": True, "csrf": "mock-csrf-authed"}}
 
+        is_multiauth = self._auth_flow == "multiauth"
         if mode_upper in ("SMS", "PHONE"):
-            endpoint = "/credential/authenticateSms"
+            endpoint = "/credential/authenticateSmsFreemium" if is_multiauth else "/credential/authenticateSms"
         else:
-            endpoint = "/credential/authenticateEmailByCode"
+            endpoint = (
+                "/credential/authenticateEmailByCodeFreemium"
+                if is_multiauth
+                else "/credential/authenticateEmailByCode"
+            )
 
         payload = {
             "challengeReason": "DEVICE_AUTH",
             "challengeMethod": "OP",
             "apiClient": "WEB",
-            "bindDevice": "false",
+            "bindDevice": "true" if is_multiauth else "false",
             "code": code.strip(),
             "csrf": self.csrf,
         }
@@ -676,7 +982,10 @@ class EmpowerDashboardClient:
         except requests.RequestException as e:
             raise LoginFailedException(f"Failed to reach login endpoint: {e}") from e
         if resp.status_code != 200:
-            raise LoginFailedException(f"Failed to reach login endpoint (HTTP {resp.status_code})")
+            raise LoginFailedException(
+                f"Failed to reach login endpoint ({self._format_http_error(resp, '/credential/authenticatePassword')})",
+                status_code=resp.status_code,
+            )
 
         try:
             res_json = resp.json()
@@ -709,17 +1018,46 @@ class EmpowerDashboardClient:
             return self.password_provider()
         return None
 
-    def reauthenticate(self, password: Optional[str] = None, username: Optional[str] = None) -> Dict[str, Any]:
+    def reauthenticate(self, password: Optional[str] = None, username: Optional[str] = None, *, auth_flow: str = "auto") -> Dict[str, Any]:
         """Re-authenticate an existing session using password when device is remembered.
 
-        Useful for unattended background syncs (cron, agents) where the session
-        cookie (JSESSIONID) has expired, but the device registration is remembered
-        (authLevel: USER_REMEMBERED), avoiding 2FA SMS challenges.
+        Uses Empower's MultiAuth flow on ``pc-api.empower-retirement.com`` and keeps
+        the legacy ``identifyUser`` flow for legacy hosts or ``auth_flow="legacy"``.
         """
         user = username or self.username or os.environ.get("EMPOWER_USERNAME") or os.environ.get("PERSONAL_CAPITAL_EMAIL")
         if not user:
             raise LoginFailedException("Cannot re-authenticate: username is not known.")
         self.username = clean_api_text(user)
+
+        use_multiauth = (
+            not self.mock_mode
+            and (auth_flow == "multiauth" or (auth_flow == "auto" and self.base_url.rstrip("/") == MIGRATED_BASE_URL))
+        )
+        if use_multiauth:
+            pw = self._resolve_reauth_password(password)
+            if not pw:
+                # Preserve legacy behavior: probe whether the current session is still valid
+                # before demanding a password when none is configured.
+                if self.csrf:
+                    try:
+                        probe = self.post(
+                            "/login/querySession",
+                            {"lastServerChangeId": "-1", "csrf": self.csrf, "apiClient": "WEB"},
+                        )
+                        if probe.status_code == 200:
+                            probe_json = probe.json()
+                            probe_header, _ = self._validate_login_response(probe_json, "session probe endpoint")
+                            if probe_header.get("success") and probe_header.get("authLevel") == "SESSION_AUTHENTICATED":
+                                if probe_header.get("csrf"):
+                                    self.csrf = probe_header["csrf"]
+                                self.save_session(self.session_file)
+                                return probe_json
+                    except (requests.RequestException, ValueError, LoginFailedException):
+                        pass
+                raise LoginFailedException("Password required for re-authentication.")
+            auth_res = self._authenticate_multiauth(self.username, pw)
+            self.save_session(self.session_file)
+            return auth_res
 
         ident_res = self.identify_user(username=self.username)
         sp_header, _ = self._validate_login_response(ident_res, "user identification endpoint")
@@ -746,6 +1084,131 @@ class EmpowerDashboardClient:
             self.save_session(self.session_file)
         return auth_res
 
+    @staticmethod
+    def _parse_curl_tokens(curl_text: str) -> Tuple[List[str], List[str], List[str], List[str]]:
+        """Extract URLs, cookie headers, X-CSRF headers, and body payloads from a cURL snippet."""
+        normalized = curl_text.replace("\\\r\n", " ").replace("\\\n", " ").strip()
+        try:
+            tokens = shlex.split(normalized, posix=True)
+        except ValueError as e:
+            raise LoginFailedException(f"Could not parse cURL snippet: {e}") from e
+        urls: List[str] = []
+        cookie_strings: List[str] = []
+        csrf_candidates: List[str] = []
+        bodies: List[str] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "curl":
+                i += 1
+                continue
+            if tok in ("-b", "--cookie") and i + 1 < len(tokens):
+                cookie_strings.append(tokens[i + 1])
+                i += 2
+                continue
+            if tok in ("-H", "--header") and i + 1 < len(tokens):
+                hdr = tokens[i + 1]
+                if ":" in hdr:
+                    hname, hval = hdr.split(":", 1)
+                    hname_low = hname.strip().lower()
+                    if hname_low == "cookie":
+                        cookie_strings.append(hval.strip())
+                    elif hname_low == "x-csrf" and hval.strip():
+                        csrf_candidates.append(hval.strip())
+                i += 2
+                continue
+            if tok in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form") and i + 1 < len(tokens):
+                bodies.append(tokens[i + 1])
+                i += 2
+                continue
+            if tok in ("-X", "--request", "-A", "--user-agent", "-e", "--referer", "-o", "--output", "-m", "--max-time", "--connect-timeout") and i + 1 < len(tokens):
+                i += 2
+                continue
+            if tok.startswith(("http://", "https://")):
+                urls.append(tok)
+            i += 1
+        return urls, cookie_strings, csrf_candidates, bodies
+
+    @staticmethod
+    def _extract_csrf_from_curl_bodies(bodies: List[str]) -> str:
+        """Pull csrf value from form-urlencoded, JSON, or multipart -F/--data-binary cURL bodies."""
+        for body in bodies:
+            stripped = body.strip()
+            # Chrome Copy-as-cURL (bash) emits ANSI-C $'...\r\n...' literals; normalize
+            # literal \r\n escapes so multipart name="csrf" fields parse cleanly.
+            if stripped.startswith("$"):
+                stripped = stripped[1:]
+            stripped = stripped.replace("\\r\\n", "\n").replace("\\n", "\n").strip()
+            if stripped.startswith("{"):
+                try:
+                    parsed_json = json.loads(stripped)
+                    if isinstance(parsed_json, dict) and isinstance(parsed_json.get("csrf"), str) and parsed_json["csrf"].strip():
+                        return parsed_json["csrf"].strip()
+                except ValueError:
+                    pass
+            if "csrf" in stripped:
+                qs = parse_qs(stripped, keep_blank_values=False)
+                vals = qs.get("csrf")
+                if vals and vals[0].strip():
+                    return vals[0].strip()
+                m = re.search(r'(?:name=["\']csrf["\'][\r\n\s]+|^\s*csrf=)([A-Za-z0-9-]+)', stripped, re.MULTILINE)
+                if m:
+                    return m.group(1)
+        return ""
+
+    def import_session_from_curl(self, curl_text: str) -> Dict[str, Any]:
+        """Import cookies and CSRF token from a browser DevTools Copy-as-cURL snippet.
+
+        Only trusted Empower origins in ``_SESSION_RESTORABLE_BASE_URLS`` are accepted,
+        and secret cookie/token values are never echoed in error messages.
+        """
+        urls, cookie_strings, csrf_candidates, bodies = self._parse_curl_tokens(curl_text)
+        matched_base = ""
+        for raw_url in urls:
+            parsed = urlsplit(raw_url)
+            origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            if origin in _SESSION_RESTORABLE_BASE_URLS:
+                matched_base = origin
+                break
+        if not matched_base:
+            raise LoginFailedException(
+                "cURL snippet does not target a trusted Empower Personal Dashboard host."
+            )
+
+        parsed_cookies: List[Tuple[str, str]] = []
+        for header_val in cookie_strings:
+            for item in header_val.split(";"):
+                if "=" not in item:
+                    continue
+                name, value = item.split("=", 1)
+                clean_name = name.strip()
+                clean_val = value.strip()
+                if clean_name and clean_val:
+                    parsed_cookies.append((clean_name, clean_val))
+        if not parsed_cookies:
+            raise LoginFailedException("No cookies found in cURL snippet (-b / Cookie header).")
+
+        csrf = csrf_candidates[0] if csrf_candidates else self._extract_csrf_from_curl_bodies(bodies)
+        if not csrf:
+            raise LoginFailedException("No CSRF token found in cURL snippet (X-CSRF header or csrf field).")
+
+        host = urlsplit(matched_base).hostname or ""
+        self.base_url = matched_base
+        self.api_endpoint = f"{self.base_url}/api"
+        self.csrf = csrf
+        self.session.cookies.clear()
+        for name, value in parsed_cookies:
+            self.session.cookies.set_cookie(
+                requests.cookies.create_cookie(
+                    name=name,
+                    value=value,
+                    domain=host,
+                    path="/",
+                    secure=True,
+                )
+            )
+        return {"base_url": self.base_url, "cookie_count": len(parsed_cookies)}
+
     def save_session(self, filepath: Optional[Union[str, Path]] = None) -> Path:
         """
         Atomically save session cookies and CSRF token with private POSIX owner-only permissions (0600).
@@ -761,6 +1224,10 @@ class EmpowerDashboardClient:
             "csrf": self.csrf,
             "cookies": self._serialize_cookies(),
         }
+        if self.device_fingerprint:
+            session_data["device_fingerprint"] = self.device_fingerprint
+        if self._auth_flow != "legacy":
+            session_data["auth_flow"] = self._auth_flow
         if self.username:
             session_data["username"] = self.username
 
@@ -885,6 +1352,12 @@ class EmpowerDashboardClient:
                 data = json.load(f)
 
             self.csrf = data.get("csrf", "") if isinstance(data.get("csrf"), str) else ""
+            raw_fp = data.get("device_fingerprint")
+            if isinstance(raw_fp, str) and raw_fp.strip():
+                self.device_fingerprint = raw_fp.strip()
+            raw_flow = data.get("auth_flow")
+            if raw_flow in ("legacy", "multiauth"):
+                self._auth_flow = raw_flow
             raw_username = data.get("username")
             if isinstance(raw_username, str) and not self.username:
                 self.username = clean_api_text(raw_username)

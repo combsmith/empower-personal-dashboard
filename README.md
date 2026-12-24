@@ -22,8 +22,8 @@ This library provides full programmatic and CLI access to:
 * **Account Balances & Net Worth Totals**: Aggregate cash, investment, credit, mortgage, loan, and other asset balances.
 * **Investment Holdings & Positions**: Security-level positions, quantities, market prices, cost basis, weights, and daily value changes across all investment accounts.
 * **Account Transactions**: Multi-year transaction history with date-range filters, account filtering, category mapping, and reverse-chronological ordering.
-* **Two-Phase Persistent Authentication**: One-time interactive 2FA setup (SMS or Email) with device binding, followed by completely unattended periodic runs.
-* **Unified Migration Awareness**: Automatic detection and transparent routing for accounts migrated to Empower's unified API endpoint (`pc-api.empower-retirement.com`).
+* **Two-Phase Persistent Authentication**: One-time interactive 2FA setup (SMS or Email) with device binding and MultiAuth support for unattended runs, plus optional browser Copy-as-cURL session import (`--import-curl`; cookies remain valid until Empower expires them).
+* **Unified Platform Default**: Targets `https://pc-api.empower-retirement.com` by default while still loading legacy `home.personalcapital.com` session files.
 * **Text Sanitization**: Built-in stripping of Unicode replacement characters (`\ufffd`) often injected by upstream broker feeds.
 * **Zero External Dependencies**: Pure Python built only on standard `requests`.
 
@@ -343,7 +343,7 @@ empower-mcp --sandbox
 ### Two-Tier Architecture
 
 As formalized in [ADR-0002](docs/adr/0002-openapi-specification.md):
-1. **Tier 1 (Upstream Wire Protocol):** Documents the private RPC-over-HTTP POST endpoints (`/api/login/identifyUser`, `/api/credential/challengeSms`, `/api/newaccount/getAccounts`, `/api/invest/getHoldings`, `/api/transaction/getUserTransactions`), `spHeader` envelopes, error handling, session cookies (`JSESSIONID`), and CSRF tokens (`X-CSRF`).
+1. **Tier 1 (Upstream Wire Protocol):** Documents the private RPC-over-HTTP POST endpoints (`/api/auth/multiauth/noauth/authenticate`, `/api/credential/authenticateToken`, legacy `/api/login/identifyUser`, `/api/credential/challengeSms`, `/api/newaccount/getAccounts`, `/api/invest/getHoldings`, `/api/transaction/getUserTransactions`), `spHeader` envelopes, error handling, session cookies (`JSESSIONID`), and CSRF tokens (`X-CSRF`).
 2. **Tier 2 (Canonical Domain Schemas):** Defines normalized component schemas matching the Python dataclasses (`DashboardBalances`, `AccountBalance`, `DashboardHoldings`, `InvestmentHolding`, `DashboardTransactions`, `Transaction`) and the `NetWorthSummary` payload consumed by the CLI and Model Context Protocol (FastMCP) server.
 
 ### Local Validation & Preview

@@ -7,9 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
+### Added
+- Support Empower's current MultiAuth login flow (`POST /api/auth/multiauth/noauth/authenticate` followed by `POST /api/credential/authenticateToken` for `REDWOOD` accounts and `*Freemium` 2FA endpoints with device binding) after `POST /api/login/identifyUser` began returning Cloudflare `HTTP 403` on 2026-12-12 ([#243](https://github.com/combsmith/empower-personal-dashboard/issues/243)).
+- Persist a per-install random 32-hex `device_fingerprint` in version 2 session files for MultiAuth requests.
+- Added `EmpowerDashboardClient.import_session_from_curl()` and CLI `--import-curl <file|->` to import and verify an authenticated browser session from DevTools Copy-as-cURL (used for `authProvider=EMPOWER` accounts that require browser-based MFA on `ira.empower-retirement.com`) ([#243](https://github.com/combsmith/empower-personal-dashboard/issues/243)).
+
 ### Changed
+- Changed `DEFAULT_BASE_URL` from retired `https://home.personalcapital.com` (which now `301`-redirects to `https://www.empower.com/`) to `https://pc-api.empower-retirement.com`, while exporting `LEGACY_BASE_URL` and keeping both origins restorable from existing session files ([#211](https://github.com/combsmith/empower-personal-dashboard/issues/211), [#243](https://github.com/combsmith/empower-personal-dashboard/issues/243)).
+- Updated OpenAPI 3.1 `servers` ordering and documented `/auth/multiauth/noauth/authenticate` and `/credential/authenticateToken`.
+- Sent dynamic same-origin `Origin` and `Referer` headers on `POST /api/*` requests and refreshed the default browser `User-Agent` from Chrome 128 to Chrome 136 ([#243](https://github.com/combsmith/empower-personal-dashboard/issues/243)).
 - README: added an "Unofficial project" notice near the top. It says the project is not affiliated with Empower and that Empower's Terms of Use restrict automated access without written consent.
 - README: replaced the inaccurate "No Password Storage" claim. Password storage is opt-in (OS keyring or a credential helper), and the session file never holds the password.
+
+### Fixed
+- Merged non-empty bootstrap cookies (`JSESSIONID`, `AWSALB`, `__cflb`, `__cf_bm`) with the scraped CSRF token during auth bootstrap without letting empty `REMEMBER_ME_COOKIE=` headers overwrite saved device-recognition cookies ([#243](https://github.com/combsmith/empower-personal-dashboard/issues/243)).
+- Surfaced HTTP status, query-stripped redirect `Location`, `Content-Type`, and sanitized Cloudflare/WAF or JSON error reasons when login requests fail ([#243](https://github.com/combsmith/empower-personal-dashboard/issues/243)).
 
 ### Removed
 - The commercial support and enterprise services offer, from the README and the `pyproject.toml` project URLs.
@@ -162,7 +176,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Authoritative OpenAPI 3.1 specification (`docs/openapi.yaml`) with Redocly CI linting and hermetic contract tests.
 - PyPI onboarding probe, build verification, and Trusted Publishing OIDC workflow.
 
-[Unreleased]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.5.0...v0.6.0
