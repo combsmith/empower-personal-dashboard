@@ -2993,10 +2993,14 @@ class TestImportCurlAndMultiAuthCli(unittest.TestCase):
                 }
                 ret = main()
             self.assertEqual(ret, 0)
+            mock_fetch.assert_called_once_with("/login/querySession")
             saved = json.loads(sess_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["csrf"], "cli-csrf-123")
             self.assertEqual(saved["username"], "imported@example.com")
             self.assertEqual(saved["base_url"], "https://pc-api.empower-retirement.com")
+            saved_cookies = {c["name"]: c["value"] for c in saved["cookies"]}
+            self.assertEqual(saved_cookies["JSESSIONID"], "cli-sess")
+            self.assertEqual(saved_cookies["PMData"], "cli-pm")
 
     def test_interactive_login_multiauth_empower_provider_prints_import_guidance(self):
         from empower_personal_dashboard.cli import interactive_login

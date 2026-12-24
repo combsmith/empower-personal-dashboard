@@ -2526,7 +2526,7 @@ class TestMultiAuthAndMigratedHost(unittest.TestCase):
             status_code=301,
             headers={
                 "Content-Type": "text/html",
-                "Location": "https://www.empower.com/landing?token=secret-should-strip",
+                "Location": "https://user:pw@www.empower.com/landing?token=secret-should-strip",
             },
             text="",
         )
@@ -2537,6 +2537,7 @@ class TestMultiAuthAndMigratedHost(unittest.TestCase):
         self.assertIn("301", msg2)
         self.assertIn("https://www.empower.com/landing", msg2)
         self.assertNotIn("secret-should-strip", msg2)
+        self.assertNotIn("user:pw@", msg2)
 
     @patch("requests.Session.get")
     @patch("requests.Session.post")

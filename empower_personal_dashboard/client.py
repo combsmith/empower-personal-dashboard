@@ -386,7 +386,8 @@ class EmpowerDashboardClient:
         location = raw_headers.get("Location") or raw_headers.get("location")
         if isinstance(location, str) and location.strip():
             parsed = urlsplit(location.strip())
-            clean_loc = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme else parsed.path
+            clean_host = parsed.netloc.rsplit("@", 1)[-1]
+            clean_loc = f"{parsed.scheme}://{clean_host}{parsed.path}" if parsed.scheme else parsed.path
             parts.append(f"location={clean_api_text(clean_loc)[:120]}")
         content_type = raw_headers.get("Content-Type") or raw_headers.get("content-type")
         if isinstance(content_type, str) and content_type.strip():
@@ -835,7 +836,7 @@ class EmpowerDashboardClient:
         use_multiauth = (
             not self.mock_mode
             and bool(password)
-            and (auth_flow == "multiauth" or (auth_flow == "auto" and "empower-retirement" in self.base_url))
+            and (auth_flow == "multiauth" or (auth_flow == "auto" and self.base_url.rstrip("/") == MIGRATED_BASE_URL))
         )
         if use_multiauth:
             return self._authenticate_multiauth(username, password or "")
@@ -1030,7 +1031,7 @@ class EmpowerDashboardClient:
 
         use_multiauth = (
             not self.mock_mode
-            and (auth_flow == "multiauth" or (auth_flow == "auto" and "empower-retirement" in self.base_url))
+            and (auth_flow == "multiauth" or (auth_flow == "auto" and self.base_url.rstrip("/") == MIGRATED_BASE_URL))
         )
         if use_multiauth:
             pw = self._resolve_reauth_password(password)

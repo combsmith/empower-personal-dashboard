@@ -725,6 +725,9 @@ def import_curl_session(
     client: EmpowerDashboardClient,
     curl_source: str,
     session_file: Path,
+    *,
+    quiet: bool = False,
+    progress_file: Any = None,
 ) -> int:
     """Import and verify an authenticated session from a Copy-as-cURL file or stdin."""
     from .client import _safe_fs_path
@@ -746,7 +749,8 @@ def import_curl_session(
         if isinstance(raw_user, str) and raw_user.strip():
             client.username = clean_api_text(raw_user)
         saved_path = client.save_session(session_file)
-        print(f"[+] Imported and verified session saved to: {saved_path} (mode 0600)")
+        if not quiet:
+            print(f"[+] Imported and verified session saved to: {saved_path} (mode 0600)", file=progress_file)
         return 0
     except (LoginFailedException, EmpowerError, ValueError, OSError, requests.RequestException) as e:
         print(f"[!] Session import failed: {e}", file=sys.stderr)
@@ -786,7 +790,11 @@ def interactive_login(
     try:
         print(f"[*] Identifying user '{email}'...")
         base_url = getattr(client, "base_url", None)
-        if not getattr(client, "mock_mode", False) is True and isinstance(base_url, str) and "empower-retirement" in base_url:
+        if (
+            not getattr(client, "mock_mode", False) is True
+            and isinstance(base_url, str)
+            and base_url.rstrip("/") == MIGRATED_BASE_URL
+        ):
             password = _complete_multiauth_interactive_login(
                 client=client,
                 email=email,
@@ -1854,7 +1862,14 @@ def main() -> int:
 
     import_curl = getattr(args, "import_curl", None)
     if isinstance(import_curl, str) and import_curl:
-        ret = import_curl_session(client=client, curl_source=import_curl, session_file=args.session_file)
+        progress_file = sys.stderr if getattr(args, "format", None) == "beancount" else None
+        ret = import_curl_session(
+            client=client,
+            curl_source=import_curl,
+            session_file=args.session_file,
+            quiet=bool(getattr(args, "quiet", False)),
+            progress_file=progress_file,
+        )
         if ret != 0:
             return ret
         if not (args.balances or args.holdings or args.transactions or args.all or args.beancount):

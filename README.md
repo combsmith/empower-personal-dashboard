@@ -22,7 +22,7 @@ This library provides full programmatic and CLI access to:
 * **Account Balances & Net Worth Totals**: Aggregate cash, investment, credit, mortgage, loan, and other asset balances.
 * **Investment Holdings & Positions**: Security-level positions, quantities, market prices, cost basis, weights, and daily value changes across all investment accounts.
 * **Account Transactions**: Multi-year transaction history with date-range filters, account filtering, category mapping, and reverse-chronological ordering.
-* **Two-Phase Persistent Authentication**: One-time interactive 2FA setup (SMS or Email) with device binding, MultiAuth support, or browser Copy-as-cURL session import (`--import-curl`), followed by unattended periodic runs.
+* **Two-Phase Persistent Authentication**: One-time interactive 2FA setup (SMS or Email) with device binding and MultiAuth support for unattended runs, plus optional browser Copy-as-cURL session import (`--import-curl`; cookies remain valid until Empower expires them).
 * **Unified Platform Default**: Targets `https://pc-api.empower-retirement.com` by default while still loading legacy `home.personalcapital.com` session files.
 * **Text Sanitization**: Built-in stripping of Unicode replacement characters (`\ufffd`) often injected by upstream broker feeds.
 * **Zero External Dependencies**: Pure Python built only on standard `requests`.
