@@ -33,6 +33,8 @@ import os
 import sys
 import time
 import uuid
+
+import requests
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO, Union
@@ -81,6 +83,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--login",
         action="store_true",
         help="Run interactive login to authenticate with 2FA and save persistent session.",
+    )
+    parser.add_argument(
+        "--import-curl",
+        type=str,
+        default=None,
+        help="Import an authenticated Empower session from a browser DevTools Copy-as-cURL file (or '-' for stdin).",
     )
     parser.add_argument(
         "--balances",
@@ -305,7 +313,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--migrated",
         action="store_true",
-        help="Connect directly to Empower unified migrated API (https://pc-api.empower-retirement.com).",
+        help="Connect directly to Empower unified API (https://pc-api.empower-retirement.com; now the default).",
     )
     parser.add_argument(
         "--api-host",
@@ -661,6 +669,90 @@ def handle_set_keyring(args: argparse.Namespace, client: EmpowerDashboardClient)
         return 1
 
 
+def _complete_multiauth_interactive_login(
+    client: EmpowerDashboardClient,
+    email: str,
+    cli_password: Optional[str],
+    cli_mode: Optional[str],
+    cli_code: Optional[str],
+    cli_credential_helper: Optional[str],
+    cli_keyring: bool,
+) -> Optional[str]:
+    """Run MultiAuth login on ``pc-api.empower-retirement.com`` and return the resolved password."""
+    password = (
+        cli_password
+        or os.environ.get("EMPOWER_PASSWORD")
+        or os.environ.get("PERSONAL_CAPITAL_PASSWORD")
+    )
+    if not password:
+        try:
+            password = resolve_password(
+                username=email,
+                credential_helper=cli_credential_helper,
+                use_keyring=cli_keyring,
+            )
+        except LoginFailedException as e:
+            print(f"[!] Credential helper warning: {e}", file=sys.stderr)
+            password = None
+    if not password:
+        password = _prompt_for_password()
+        if password is None:
+            return None
+
+    try:
+        client.login(email, password)
+        print("[+] Login successful! Session authenticated.")
+        return password
+    except RequireTwoFactorException as exc:
+        if "import-curl" in str(exc):
+            print(f"[!] {exc}", file=sys.stderr)
+            return None
+        print("[*] Two-factor authentication (2FA) is required.")
+        mode = cli_mode
+        if not mode:
+            mode_input = input("Send 2FA challenge via [S]MS or [E]mail? (default: SMS): ").strip().upper()
+            mode = "EMAIL" if mode_input.startswith("E") else "SMS"
+        print(f"[*] Requesting 2FA challenge code via {mode}...")
+        client.request_2fa_challenge(mode=mode)
+        code = cli_code or input("Enter the 6-digit verification code: ").strip()
+        print("[*] Submitting verification code...")
+        client.submit_2fa_code(code=code, mode=mode)
+        print("[+] 2FA verified and device registered.")
+        return password
+
+
+def import_curl_session(
+    client: EmpowerDashboardClient,
+    curl_source: str,
+    session_file: Path,
+) -> int:
+    """Import and verify an authenticated session from a Copy-as-cURL file or stdin."""
+    from .client import _safe_fs_path
+
+    try:
+        if curl_source == "-":
+            curl_text = sys.stdin.read()
+        else:
+            safe_path = _safe_fs_path(curl_source, description="cURL import file", action="read")
+            curl_text = safe_path.read_text(encoding="utf-8")
+        client.import_session_from_curl(curl_text)
+        res = client.fetch("/login/querySession")
+        sp_header = res.get("spHeader", {}) if isinstance(res, dict) else {}
+        if sp_header.get("authLevel") != "SESSION_AUTHENTICATED":
+            raise LoginFailedException(
+                f"Imported session is not authenticated (authLevel={sp_header.get('authLevel')!r})."
+            )
+        raw_user = sp_header.get("username")
+        if isinstance(raw_user, str) and raw_user.strip():
+            client.username = clean_api_text(raw_user)
+        saved_path = client.save_session(session_file)
+        print(f"[+] Imported and verified session saved to: {saved_path} (mode 0600)")
+        return 0
+    except (LoginFailedException, EmpowerError, ValueError, OSError, requests.RequestException) as e:
+        print(f"[!] Session import failed: {e}", file=sys.stderr)
+        return 1
+
+
 def interactive_login(
     client: EmpowerDashboardClient,
     session_file: Path,
@@ -693,6 +785,31 @@ def interactive_login(
 
     try:
         print(f"[*] Identifying user '{email}'...")
+        base_url = getattr(client, "base_url", None)
+        if not getattr(client, "mock_mode", False) is True and isinstance(base_url, str) and "empower-retirement" in base_url:
+            password = _complete_multiauth_interactive_login(
+                client=client,
+                email=email,
+                cli_password=cli_password,
+                cli_mode=cli_mode,
+                cli_code=cli_code,
+                cli_credential_helper=cli_credential_helper,
+                cli_keyring=cli_keyring,
+            )
+            if password is None:
+                return 1
+            if cli_set_keyring:
+                try:
+                    set_password_in_keyring(username=email, password=password)
+                    print(f"[+] Password for '{email}' securely saved to system keyring.")
+                except Exception as e:
+                    print(f"[!] Failed to store password in keyring: {e}", file=sys.stderr)
+                    return 1
+            saved_path = client.save_session(session_file)
+            print(f"[+] Session saved successfully to: {saved_path} (mode 0600)")
+            print("[+] You can now run unattended periodic extractions without prompts.")
+            return 0
+
         ident_res = client.identify_user(username=email)
         sp_header = ident_res.get("spHeader", {})
         auth_level = sp_header.get("authLevel", "")
@@ -1721,6 +1838,23 @@ def main() -> int:
 
     if getattr(args, "set_keyring", False) and not getattr(args, "login", False):
         ret = handle_set_keyring(args, client)
+        if ret != 0:
+            return ret
+        import_curl = getattr(args, "import_curl", None)
+        has_import_curl = isinstance(import_curl, str) and bool(import_curl)
+        if not (
+            has_import_curl
+            or args.balances
+            or args.holdings
+            or args.transactions
+            or args.all
+            or args.beancount
+        ):
+            return 0
+
+    import_curl = getattr(args, "import_curl", None)
+    if isinstance(import_curl, str) and import_curl:
+        ret = import_curl_session(client=client, curl_source=import_curl, session_file=args.session_file)
         if ret != 0:
             return ret
         if not (args.balances or args.holdings or args.transactions or args.all or args.beancount):

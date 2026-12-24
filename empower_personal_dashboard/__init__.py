@@ -7,6 +7,7 @@ Export all core models, exceptions, and client.
 from .client import (
     DEFAULT_BASE_URL,
     DEFAULT_SESSION_FILE,
+    LEGACY_BASE_URL,
     MIGRATED_BASE_URL,
     EmpowerDashboardClient,
 )
@@ -43,7 +44,7 @@ from .credentials import (
 )
 from .sanitizers import clean_api_text
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 def create_mcp_server(*args, **kwargs):
     """Lazy loader for creating the FastMCP server instance."""
@@ -69,6 +70,7 @@ __all__ = [
     "LedgerAppendError",
     "clean_api_text",
     "DEFAULT_BASE_URL",
+    "LEGACY_BASE_URL",
     "MIGRATED_BASE_URL",
     "DEFAULT_SESSION_FILE",
     "DEFAULT_KEYRING_SERVICE",

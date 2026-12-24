@@ -308,7 +308,12 @@ class TestClientSessionPersistence(unittest.TestCase):
 
 class TestClientAuthentication(unittest.TestCase):
     def setUp(self):
-        self.client = EmpowerDashboardClient(session_file=Path("/tmp/dummy_sess.json"), mock_mode=False)
+        from empower_personal_dashboard.client import LEGACY_BASE_URL
+        self.client = EmpowerDashboardClient(
+            session_file=Path("/tmp/dummy_sess.json"),
+            base_url=LEGACY_BASE_URL,
+            mock_mode=False,
+        )
 
     @patch("requests.Session.get")
     @patch("requests.Session.post")
@@ -861,7 +866,12 @@ class TestClientAuthentication(unittest.TestCase):
 
 class TestClientDataParsing(unittest.TestCase):
     def setUp(self):
-        self.client = EmpowerDashboardClient(session_file=Path("/tmp/dummy_sess.json"), mock_mode=False)
+        from empower_personal_dashboard.client import LEGACY_BASE_URL
+        self.client = EmpowerDashboardClient(
+            session_file=Path("/tmp/dummy_sess.json"),
+            base_url=LEGACY_BASE_URL,
+            mock_mode=False,
+        )
         self.client.csrf = "authed-csrf"
 
     @patch("requests.Session.post")
@@ -1620,7 +1630,7 @@ class TestClientReauthenticateAndAutoRefresh(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         session_file = Path(tmp.name).resolve() / "dummy_sess.json"
-        self.client = EmpowerDashboardClient(session_file=session_file, mock_mode=False)
+        self.client = EmpowerDashboardClient(session_file=session_file, base_url="https://home.personalcapital.com", mock_mode=False)
         self.client.username = "user@example.com"
         self.client.csrf = "csrf-token-123"
 
@@ -2093,7 +2103,7 @@ class TestLocalFileHandlingHardening(unittest.TestCase):
 
             client = EmpowerDashboardClient(session_file=root / "other.json", mock_mode=False)
             self.assertFalse(client.load_session(link))
-            self.assertEqual(client.base_url, "https://home.personalcapital.com")
+            self.assertEqual(client.base_url, "https://pc-api.empower-retirement.com")
             self.assertNotEqual(client.csrf, "evil")
 
     @unittest.skipUnless(hasattr(os, "symlink"), "requires symlink support")
@@ -2132,8 +2142,8 @@ class TestLocalFileHandlingHardening(unittest.TestCase):
             )
             client = EmpowerDashboardClient(session_file=Path(tmpdir) / "other.json", mock_mode=False)
             self.assertTrue(client.load_session(session_file))
-            self.assertEqual(client.base_url, "https://home.personalcapital.com")
-            self.assertEqual(client.api_endpoint, "https://home.personalcapital.com/api")
+            self.assertEqual(client.base_url, "https://pc-api.empower-retirement.com")
+            self.assertEqual(client.api_endpoint, "https://pc-api.empower-retirement.com/api")
             # The rest of the session still loads.
             self.assertEqual(client.csrf, "synthetic-csrf")
 
@@ -2385,6 +2395,549 @@ class TestLocalFileHandlingHardening(unittest.TestCase):
                 self.assertTrue(reloaded.load_session(session_file))
             self.assertEqual(reloaded.csrf, "synthetic-csrf")
             self.assertEqual([p.name for p in session_file.parent.iterdir()], ["session.json"])
+
+
+class TestMultiAuthAndMigratedHost(unittest.TestCase):
+    """Regression tests for #243 (MultiAuth, cookies, headers, error diagnostics) and #211."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.session_file = Path(tmp.name).resolve() / "session.json"
+        self.client = EmpowerDashboardClient(session_file=self.session_file, mock_mode=False)
+
+    def test_default_base_url_is_migrated_host_and_both_hosts_restorable(self):
+        from empower_personal_dashboard.client import (
+            DEFAULT_BASE_URL,
+            LEGACY_BASE_URL,
+            MIGRATED_BASE_URL,
+        )
+
+        self.assertEqual(DEFAULT_BASE_URL, "https://pc-api.empower-retirement.com")
+        self.assertEqual(DEFAULT_BASE_URL, MIGRATED_BASE_URL)
+        self.assertEqual(self.client.base_url, MIGRATED_BASE_URL)
+
+        # Legacy session files must still load cleanly.
+        self.session_file.write_text(
+            json.dumps({
+                "version": 2,
+                "base_url": LEGACY_BASE_URL,
+                "csrf": "legacy-csrf",
+                "cookies": [],
+            }),
+            encoding="utf-8",
+        )
+        reloaded = EmpowerDashboardClient(session_file=self.session_file, mock_mode=False)
+        self.assertEqual(reloaded.base_url, LEGACY_BASE_URL)
+        self.assertEqual(reloaded.csrf, "legacy-csrf")
+
+    @patch("empower_personal_dashboard.client.requests.Session")
+    def test_get_csrf_merge_cookies_keeps_preserved_cookies_and_updates_bootstrap(self, mock_session_cls):
+        # Seed expired session jar with device-recognition cookies and a stale JSESSIONID.
+        self.client.session.cookies.set(
+            "JSESSIONID", "stale-jsid", domain="pc-api.empower-retirement.com", path="/"
+        )
+        self.client.session.cookies.set(
+            "REMEMBER_ME_COOKIE", "keep-remember", domain="pc-api.empower-retirement.com", path="/"
+        )
+        self.client.session.cookies.set(
+            "PMData", "keep-pmdata", domain="pc-api.empower-retirement.com", path="/"
+        )
+
+        scratch_jar = requests.cookies.RequestsCookieJar()
+        scratch_jar.set("JSESSIONID", "fresh-jsid", domain="pc-api.empower-retirement.com", path="/")
+        scratch_jar.set("AWSALB", "fresh-alb", domain="pc-api.empower-retirement.com", path="/")
+        scratch_jar.set("__cf_bm", "fresh-cfbm", domain=".empower-retirement.com", path="/")
+        # goHome emits an empty REMEMBER_ME_COOKIE=; it must never clobber the saved value.
+        scratch_jar.set("REMEMBER_ME_COOKIE", "", domain="pc-api.empower-retirement.com", path="/")
+
+        scratch_session = MagicMock()
+        scratch_resp = MagicMock()
+        scratch_resp.text = "<html>window.csrf = 'fresh-csrf';</html>"
+        scratch_session.get.return_value = scratch_resp
+        scratch_session.cookies = scratch_jar
+        scratch_session.__enter__.return_value = scratch_session
+        scratch_session.__exit__.return_value = False
+        mock_session_cls.return_value = scratch_session
+
+        token = self.client._get_csrf_from_homepage(merge_cookies=True)
+
+        self.assertEqual(token, "fresh-csrf")
+        self.assertEqual(
+            self.client.session.cookies.get("JSESSIONID", domain="pc-api.empower-retirement.com"),
+            "fresh-jsid",
+        )
+        self.assertEqual(
+            self.client.session.cookies.get("AWSALB", domain="pc-api.empower-retirement.com"),
+            "fresh-alb",
+        )
+        self.assertEqual(
+            self.client.session.cookies.get("__cf_bm", domain=".empower-retirement.com"),
+            "fresh-cfbm",
+        )
+        self.assertEqual(
+            self.client.session.cookies.get("REMEMBER_ME_COOKIE", domain="pc-api.empower-retirement.com"),
+            "keep-remember",
+        )
+        self.assertEqual(
+            self.client.session.cookies.get("PMData", domain="pc-api.empower-retirement.com"),
+            "keep-pmdata",
+        )
+
+    @patch("requests.Session.post")
+    def test_post_sends_same_origin_headers_and_current_ua(self, mock_post):
+        from empower_personal_dashboard.client import DEFAULT_HEADERS
+
+        self.assertNotIn("Chrome/128.", DEFAULT_HEADERS["User-Agent"])
+        mock_resp = MagicMock(status_code=200, text="{}")
+        mock_resp.json.return_value = {}
+        mock_post.return_value = mock_resp
+
+        self.client.csrf = "csrf-abc"
+        self.client.post("/login/querySession", {"csrf": "csrf-abc"})
+
+        sent_headers = mock_post.call_args.kwargs["headers"]
+        self.assertEqual(sent_headers["Origin"], "https://pc-api.empower-retirement.com")
+        self.assertEqual(
+            sent_headers["Referer"],
+            "https://pc-api.empower-retirement.com/page/login/goHome",
+        )
+        self.assertEqual(sent_headers["X-CSRF"], "csrf-abc")
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_identify_user_surfaces_http_403_cloudflare_and_redirect_diagnostics(self, mock_post, mock_get):
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'csrf';</html>")
+        cf_resp = MagicMock(
+            status_code=403,
+            headers={"Content-Type": "text/html; charset=UTF-8"},
+            text="<html><title>Attention Required! | Cloudflare</title></html>",
+        )
+        mock_post.return_value = cf_resp
+
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.identify_user("user@example.com")
+        msg = str(ctx.exception)
+        self.assertIn("403", msg)
+        self.assertIn("text/html", msg)
+        self.assertIn("Cloudflare", msg)
+
+        redir_resp = MagicMock(
+            status_code=301,
+            headers={
+                "Content-Type": "text/html",
+                "Location": "https://www.empower.com/landing?token=secret-should-strip",
+            },
+            text="",
+        )
+        mock_post.return_value = redir_resp
+        with self.assertRaises(LoginFailedException) as ctx2:
+            self.client.identify_user("user@example.com")
+        msg2 = str(ctx2.exception)
+        self.assertIn("301", msg2)
+        self.assertIn("https://www.empower.com/landing", msg2)
+        self.assertNotIn("secret-should-strip", msg2)
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_login_multiauth_redwood_success_and_persists_device_fingerprint(self, mock_post, mock_get):
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        auth_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_resp.json.return_value = {
+            "success": True,
+            "idToken": "token-sample",
+            "authProvider": "REDWOOD",
+            "accuCode": "MYERIRA",
+        }
+        tok_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        tok_resp.json.return_value = {
+            "spHeader": {
+                "success": True,
+                "authLevel": "SESSION_AUTHENTICATED",
+                "csrf": "authed-csrf-999",
+                "username": "user@example.com",
+            },
+            "spData": {},
+        }
+        mock_post.side_effect = [auth_resp, tok_resp]
+
+        res = self.client.login("user@example.com", "synthetic-password")
+
+        self.assertEqual(res["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
+        self.assertEqual(self.client.csrf, "authed-csrf-999")
+        self.assertTrue(self.client.device_fingerprint)
+        self.assertEqual(len(self.client.device_fingerprint), 32)
+        first_call_url = mock_post.call_args_list[0][0][0]
+        second_call_url = mock_post.call_args_list[1][0][0]
+        self.assertTrue(first_call_url.endswith("/api/auth/multiauth/noauth/authenticate"))
+        self.assertTrue(second_call_url.endswith("/api/credential/authenticateToken"))
+        sent_json = mock_post.call_args_list[0].kwargs["json"]
+        self.assertEqual(sent_json["accu"], "MYERIRA")
+        self.assertEqual(sent_json["flowName"], "mfa")
+        self.assertEqual(sent_json["requestSrc"], "empower_browser")
+
+        self.client.save_session(self.session_file)
+        reloaded = EmpowerDashboardClient(session_file=self.session_file, mock_mode=False)
+        self.assertEqual(reloaded.device_fingerprint, self.client.device_fingerprint)
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_login_multiauth_redwood_mfa_routes_to_freemium_endpoints(self, mock_post, mock_get):
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        auth_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_resp.json.return_value = {
+            "success": True,
+            "idToken": "token-mfa",
+            "authProvider": "REDWOOD",
+            # Untrusted destination host must be ignored in favor of self.base_url.
+            "destinationUrl": "https://evil.example/steal-token",
+        }
+        tok_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        tok_resp.json.return_value = {
+            "spHeader": {
+                "success": False,
+                "csrf": "mfa-csrf",
+                "errors": [{"code": 200, "message": "Authorization required"}],
+            },
+            "spData": {},
+        }
+        chall_resp = MagicMock(status_code=200, json=lambda: {"spHeader": {"success": True, "csrf": "mfa-csrf"}})
+        verify_resp = MagicMock(
+            status_code=200,
+            json=lambda: {"spHeader": {"success": True, "authLevel": "SESSION_AUTHENTICATED", "csrf": "bound-csrf"}},
+        )
+        mock_post.side_effect = [auth_resp, tok_resp, chall_resp, verify_resp]
+
+        with self.assertRaises(RequireTwoFactorException):
+            self.client.login("user@example.com", "synthetic-password")
+
+        self.assertTrue(
+            mock_post.call_args_list[1][0][0].startswith("https://pc-api.empower-retirement.com/api/credential/authenticateToken")
+        )
+        self.client.request_2fa_challenge(mode="SMS")
+        self.assertTrue(mock_post.call_args_list[2][0][0].endswith("/credential/challengeSmsFreemium"))
+        self.client.submit_2fa_code("123456", mode="SMS")
+        self.assertTrue(mock_post.call_args_list[3][0][0].endswith("/credential/authenticateSmsFreemium"))
+        self.assertEqual(mock_post.call_args_list[3].kwargs["data"]["bindDevice"], "true")
+        self.assertEqual(self.client.csrf, "bound-csrf")
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_login_multiauth_empower_provider_guides_browser_import(self, mock_post, mock_get):
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        auth_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_resp.json.return_value = {
+            "success": True,
+            "idToken": "token-empower",
+            "authProvider": "EMPOWER",
+            "accuCode": "MYERIRA",
+        }
+        ira_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_resp.json.return_value = {"state": "ACTIVATION_CODE_INFO"}
+        mock_post.side_effect = [auth_resp, ira_resp]
+
+        with self.assertRaises(RequireTwoFactorException) as ctx:
+            self.client.login("user@example.com", "synthetic-password")
+        self.assertIn("import-curl", str(ctx.exception))
+        self.assertIn("ira.empower-retirement.com", mock_post.call_args_list[1][0][0])
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_login_multiauth_bad_password_uses_lockout_compatible_message(self, mock_post, mock_get):
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        bad_resp = MagicMock(
+            status_code=401,
+            headers={"Content-Type": "application/json"},
+            text='{"status":"FAIL","error":{"code":"error.passcode.incorrect","message":"Unauthorized"}}',
+        )
+        bad_resp.json.return_value = {
+            "status": "FAIL",
+            "error": {"code": "error.passcode.incorrect", "message": "Unauthorized"},
+        }
+        mock_post.return_value = bad_resp
+
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.login("user@example.com", "wrong-pass")
+        self.assertTrue(str(ctx.exception).startswith("Authentication failed:"))
+
+    def test_import_session_from_curl_validates_origin_and_extracts_auth(self):
+        curl_snippet = (
+            "curl 'https://pc-api.empower-retirement.com/api/login/querySession' "
+            "-H 'Origin: https://pc-api.empower-retirement.com' "
+            "-b 'JSESSIONID=sess-123; PMData=pm-456; __cf_bm=cf-789' "
+            "--data-raw 'csrf=csrf-tok-abc&apiClient=WEB&lastServerChangeId=-1'"
+        )
+        meta = self.client.import_session_from_curl(curl_snippet)
+        self.assertEqual(meta["base_url"], "https://pc-api.empower-retirement.com")
+        self.assertEqual(meta["cookie_count"], 3)
+        self.assertEqual(self.client.csrf, "csrf-tok-abc")
+        self.assertEqual(
+            self.client.session.cookies.get("JSESSIONID", domain="pc-api.empower-retirement.com"),
+            "sess-123",
+        )
+
+        # Multipart Copy-as-cURL with X-CSRF header also parses cleanly.
+        multipart_snippet = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts' "
+            "-H 'Cookie: JSESSIONID=mp-1; AWSALB=alb-2' "
+            "-H 'X-CSRF: header-csrf-xyz'"
+        )
+        self.client.import_session_from_curl(multipart_snippet)
+        self.assertEqual(self.client.csrf, "header-csrf-xyz")
+
+        # Untrusted hosts must be rejected without mutating cookies or leaking secrets.
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.import_session_from_curl(
+                "curl 'https://attacker.example/api/login/querySession' "
+                "-b 'JSESSIONID=evil-secret' --data-raw 'csrf=evil-csrf'"
+            )
+        self.assertNotIn("evil-secret", str(ctx.exception))
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_reauthenticate_multiauth_uses_password_provider_and_saves_session(self, mock_post, mock_get):
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        auth_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_resp.json.return_value = {
+            "success": True,
+            "idToken": "token-reauth",
+            "authProvider": "REDWOOD",
+        }
+        tok_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        tok_resp.json.return_value = {
+            "spHeader": {
+                "success": True,
+                "authLevel": "SESSION_AUTHENTICATED",
+                "csrf": "reauth-csrf",
+                "username": "user@example.com",
+            },
+            "spData": {},
+        }
+        mock_post.side_effect = [auth_resp, tok_resp]
+        self.client.username = "user@example.com"
+        self.client.password_provider = MagicMock(return_value="provided-pw")
+
+        res = self.client.reauthenticate()
+        self.assertEqual(res["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
+        self.client.password_provider.assert_called_once()
+        saved = json.loads(self.session_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["csrf"], "reauth-csrf")
+        self.assertEqual(saved["device_fingerprint"], self.client.device_fingerprint)
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_multiauth_edge_cases_and_error_paths(self, mock_post, mock_get):
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+
+        # Network failure on MultiAuth endpoint
+        mock_post.side_effect = requests.ConnectionError("boom")
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.login("user@example.com", "pw")
+        self.assertIn("boom", str(ctx.exception))
+
+        # Non-200 HTTP error (503) with spHeader JSON error summary
+        err_503 = MagicMock(status_code=503, headers={"Content-Type": "application/json"}, text="{}")
+        err_503.json.return_value = {"spHeader": {"errors": [{"code": 503, "message": "Unavailable"}]}}
+        mock_post.side_effect = [err_503]
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.login("user@example.com", "pw")
+        self.assertIn("503", str(ctx.exception))
+        self.assertIn("Unavailable", str(ctx.exception))
+
+        # Malformed JSON on MultiAuth endpoint
+        bad_json = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text="not-json")
+        bad_json.json.side_effect = ValueError("bad json")
+        mock_post.side_effect = [bad_json]
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.login("user@example.com", "pw")
+        self.assertIn("Malformed", str(ctx.exception))
+
+        # success=False response
+        rejected = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text="{}")
+        rejected.json.return_value = {"success": False, "error": {"code": "denied", "message": "Blocked"}}
+        mock_post.side_effect = [rejected]
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.login("user@example.com", "pw")
+        self.assertIn("Authentication failed:", str(ctx.exception))
+
+        # REDWOOD token exchange network/HTTP/JSON/failure errors
+        auth_ok = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_ok.json.return_value = {
+            "success": True,
+            "idToken": "token-ok",
+            "authProvider": "REDWOOD",
+            "destinationUrl": "https://pc-api.empower-retirement.com/api/credential/authenticateToken",
+        }
+        mock_post.side_effect = [auth_ok, requests.Timeout("timed out")]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+        tok_500 = MagicMock(status_code=500, headers={"Content-Type": "text/plain"}, text="err")
+        tok_500.json.side_effect = ValueError("no json")
+        mock_post.side_effect = [auth_ok, tok_500]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+        tok_bad_json = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text="bad")
+        tok_bad_json.json.side_effect = ValueError("bad")
+        mock_post.side_effect = [auth_ok, tok_bad_json]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+        tok_fail = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text="{}")
+        tok_fail.json.return_value = {
+            "spHeader": {"success": False, "errors": [{"code": 401, "message": "Token expired"}]}
+        }
+        mock_post.side_effect = [auth_ok, tok_fail]
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.login("user@example.com", "pw")
+        self.assertIn("Token expired", str(ctx.exception))
+
+        # EMPOWER provider error paths: network, HTTP 500, malformed JSON, unexpected state
+        emp_ok = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        emp_ok.json.return_value = {"success": True, "idToken": "token-emp", "authProvider": "EMPOWER"}
+        mock_post.side_effect = [emp_ok, requests.ConnectionError("net")]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+        ira_500 = MagicMock(status_code=500, headers={"Content-Type": "text/html"}, text="err")
+        mock_post.side_effect = [emp_ok, ira_500]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+        ira_bad_json = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_bad_json.json.side_effect = ValueError("bad")
+        mock_post.side_effect = [emp_ok, ira_bad_json]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+        ira_unknown = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_unknown.json.return_value = {"state": "OTHER_STATE"}
+        mock_post.side_effect = [emp_ok, ira_unknown]
+        with self.assertRaises(LoginFailedException) as ctx:
+            self.client.login("user@example.com", "pw")
+        self.assertIn("OTHER_STATE", str(ctx.exception))
+
+        # Email 2FA routing under multiauth
+        self.client._auth_flow = "multiauth"
+        self.client.csrf = "mfa-csrf"
+        email_ok = MagicMock(status_code=200, json=lambda: {"spHeader": {"success": True, "csrf": "mfa-csrf-2"}})
+        mock_post.side_effect = [email_ok, email_ok]
+        self.client.request_2fa_challenge(mode="EMAIL")
+        self.assertTrue(mock_post.call_args_list[-1][0][0].endswith("/credential/challengeEmailFreemium"))
+        self.client.submit_2fa_code("654321", mode="EMAIL")
+        self.assertTrue(mock_post.call_args_list[-1][0][0].endswith("/credential/authenticateEmailByCodeFreemium"))
+
+        # reauthenticate missing password on MultiAuth
+        self.client.username = "user@example.com"
+        self.client.csrf = ""
+        self.client.password_provider = None
+        with self.assertRaises(LoginFailedException):
+            self.client.reauthenticate()
+
+        # destinationUrl scheme validation
+        self.assertEqual(
+            self.client._resolve_redwood_token_endpoint("http://pc-api.empower-retirement.com/api/credential/authenticateToken"),
+            "/credential/authenticateToken",
+        )
+        self.assertEqual(
+            self.client._resolve_redwood_token_endpoint("https://pc-api.empower-retirement.com/api/other"),
+            "/credential/authenticateToken",
+        )
+
+    def test_import_session_from_curl_multipart_json_and_errors(self):
+        # Multipart body without "csrf=" must still extract CSRF token.
+        multipart = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts' \\\n"
+            "-X POST -A 'TestAgent' "
+            "-b 'JSESSIONID=mp-sess' "
+            "--data-binary $'------b\\r\\nContent-Disposition: form-data; name=\"csrf\"\\r\\n\\r\\nmp-csrf-99\\r\\n------b--'"
+        )
+        self.client.import_session_from_curl(multipart)
+        self.assertEqual(self.client.csrf, "mp-csrf-99")
+
+        # JSON body csrf extraction
+        json_curl = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts' "
+            "-b 'JSESSIONID=json-sess' "
+            "--data-raw '{\"csrf\": \"json-csrf-77\"}'"
+        )
+        self.client.import_session_from_curl(json_curl)
+        self.assertEqual(self.client.csrf, "json-csrf-77")
+
+        # Unbalanced quote error
+        with self.assertRaises(LoginFailedException):
+            self.client.import_session_from_curl("curl 'unterminated")
+
+        # Missing cookies
+        with self.assertRaises(LoginFailedException):
+            self.client.import_session_from_curl(
+                "curl 'https://pc-api.empower-retirement.com/api/login/querySession' -H 'X-CSRF: abc'"
+            )
+
+        # Missing CSRF
+        with self.assertRaises(LoginFailedException):
+            self.client.import_session_from_curl(
+                "curl 'https://pc-api.empower-retirement.com/api/login/querySession' -b 'JSESSIONID=abc'"
+            )
+
+    @patch("empower_personal_dashboard.client.requests.Session")
+    def test_get_csrf_merge_cookies_skips_merge_when_no_csrf_found(self, mock_session_cls):
+        self.client.session.cookies.set(
+            "JSESSIONID", "keep-active", domain="pc-api.empower-retirement.com", path="/"
+        )
+        scratch_jar = requests.cookies.RequestsCookieJar()
+        scratch_jar.set("JSESSIONID", "anon-redirect", domain="pc-api.empower-retirement.com", path="/")
+        scratch_session = MagicMock()
+        scratch_session.get.return_value = MagicMock(text="<html>redirected marketing page</html>")
+        scratch_session.cookies = scratch_jar
+        scratch_session.__enter__.return_value = scratch_session
+        scratch_session.__exit__.return_value = False
+        mock_session_cls.return_value = scratch_session
+
+        self.assertIsNone(self.client._get_csrf_from_homepage(merge_cookies=True))
+        self.assertEqual(
+            self.client.session.cookies.get("JSESSIONID", domain="pc-api.empower-retirement.com"),
+            "keep-active",
+        )
+
+    def test_sanitize_payload_redacts_tokens_and_auth_flow_roundtrips(self):
+        sanitized = self.client._sanitize_payload({
+            "password": "pw-value",
+            "idToken": "tok-value",
+            "accessToken": "acc-value",
+            "refreshToken": "ref-value",
+            "samlToken": "saml-value",
+            "safe": "ok",
+        })
+        for key in ("password", "idToken", "accessToken", "refreshToken", "samlToken"):
+            self.assertEqual(sanitized[key], "***REDACTED***")
+        self.assertEqual(sanitized["safe"], "ok")
+
+        self.client._auth_flow = "multiauth"
+        self.client.save_session(self.session_file)
+        reloaded = EmpowerDashboardClient(session_file=self.session_file, mock_mode=False)
+        self.assertEqual(reloaded._auth_flow, "multiauth")
+
+    @patch("requests.Session.post")
+    def test_reauthenticate_multiauth_without_password_probes_query_session(self, mock_post):
+        self.client.username = "user@example.com"
+        self.client.csrf = "active-csrf"
+        self.client.password_provider = None
+        probe_resp = MagicMock(status_code=200)
+        probe_resp.json.return_value = {
+            "spHeader": {
+                "success": True,
+                "authLevel": "SESSION_AUTHENTICATED",
+                "csrf": "rotated-csrf",
+            }
+        }
+        mock_post.return_value = probe_resp
+
+        res = self.client.reauthenticate()
+        self.assertEqual(res["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
+        self.assertEqual(self.client.csrf, "rotated-csrf")
+        self.assertTrue(mock_post.call_args.args[0].endswith("/login/querySession"))
 
 
 if __name__ == "__main__":

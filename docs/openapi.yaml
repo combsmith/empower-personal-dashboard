@@ -6,7 +6,7 @@ info:
     Models the upstream RPC-over-HTTP wire protocol and canonical financial domain models for linked bank, credit, loan, and investment accounts.
 
     All data models and examples adhere strictly to the project's Zero-PII mandate using synthetic test benchmarks.
-  version: 0.8.0
+  version: 0.9.0
   contact:
     name: Empower Personal Dashboard Contributors
     url: https://github.com/combsmith/empower-personal-dashboard
@@ -15,16 +15,113 @@ info:
     identifier: MIT
 
 servers:
-  - url: https://home.personalcapital.com/api
-    description: Default legacy web API endpoint
   - url: https://pc-api.empower-retirement.com/api
-    description: Unified platform migrated API endpoint (auto-routed on Code 920)
+    description: Default unified platform API endpoint
+  - url: https://home.personalcapital.com/api
+    description: Legacy web API endpoint (retired; retained for old session compatibility)
 
 security:
   - CookieAuth: []
     CsrfToken: []
 
 paths:
+  /auth/multiauth/noauth/authenticate:
+    post:
+      summary: Authenticate credentials via MultiAuth
+      description: |-
+        Submits credentials and per-install device metadata to Empower's current MultiAuth endpoint,
+        returning a short-lived ``idToken`` and ``authProvider`` (``REDWOOD`` or ``EMPOWER``).
+      operationId: multiauthAuthenticate
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - userName
+                - password
+                - flowName
+                - accu
+              properties:
+                userName:
+                  type: string
+                  example: user@example.com
+                password:
+                  type: string
+                  format: password
+                  example: synthetic-password
+                flowName:
+                  type: string
+                  example: mfa
+                accu:
+                  type: string
+                  example: MYERIRA
+                requestSrc:
+                  type: string
+                  example: empower_browser
+                deviceFingerPrint:
+                  type: string
+                  example: 0123456789abcdef0123456789abcdef
+      responses:
+        '200':
+          description: MultiAuth token issued.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  idToken:
+                    type: string
+                  authProvider:
+                    type: string
+                  accuCode:
+                    type: string
+                  destinationUrl:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /credential/authenticateToken:
+    post:
+      summary: Exchange MultiAuth idToken for a Personal Dashboard session
+      description: |-
+        Exchanges a ``REDWOOD`` MultiAuth ``idToken`` for an authenticated session cookie and CSRF token,
+        or signals that two-factor authentication is required.
+      operationId: authenticateToken
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - idToken
+                - apiClient
+              properties:
+                idToken:
+                  type: string
+                apiClient:
+                  type: string
+                  example: WEB
+      responses:
+        '200':
+          description: Token exchange result envelope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RpcEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
   /login/identifyUser:
     post:
       summary: Identify user and initiate authentication

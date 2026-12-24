@@ -2698,6 +2698,7 @@ class TestCliCredentialsAndKeyring(unittest.TestCase):
             sess_path = Path(tmpdir) / "session.json"
             sess_path.write_text(json.dumps({
                 "version": 2,
+                "base_url": "https://home.personalcapital.com",
                 "username": "unattended@example.com",
                 "csrf": "old-csrf",
                 "cookies": [{"name": "foo", "value": "bar"}],
@@ -2760,6 +2761,7 @@ class TestCliCredentialsAndKeyring(unittest.TestCase):
             sess_path = Path(tmpdir) / "session.json"
             sess_path.write_text(json.dumps({
                 "version": 2,
+                "base_url": "https://home.personalcapital.com",
                 "username": "keyringuser@example.com",
                 "csrf": "old-csrf",
                 "cookies": [{"name": "foo", "value": "bar"}],
@@ -2960,6 +2962,165 @@ class TestCliCredentialsAndKeyring(unittest.TestCase):
             mock_reconcile.assert_called_once_with(
                 transactions, holdings, policy="warn",
             )
+
+
+class TestImportCurlAndMultiAuthCli(unittest.TestCase):
+    """CLI tests for --import-curl and MultiAuth interactive_login (#243)."""
+
+    def test_import_curl_flag_reads_file_and_saves_session(self):
+        from empower_personal_dashboard.cli import main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            curl_file = root / "empower.curl"
+            curl_file.write_text(
+                "curl 'https://pc-api.empower-retirement.com/api/login/querySession' "
+                "-b 'JSESSIONID=cli-sess; PMData=cli-pm' "
+                "--data-raw 'csrf=cli-csrf-123&apiClient=WEB'",
+                encoding="utf-8",
+            )
+            sess_path = root / "session.json"
+            with patch(
+                "sys.argv",
+                ["empower", "--import-curl", str(curl_file), "--session-file", str(sess_path)],
+            ), patch("empower_personal_dashboard.client.EmpowerDashboardClient.fetch") as mock_fetch:
+                mock_fetch.return_value = {
+                    "spHeader": {
+                        "success": True,
+                        "authLevel": "SESSION_AUTHENTICATED",
+                        "username": "imported@example.com",
+                    }
+                }
+                ret = main()
+            self.assertEqual(ret, 0)
+            saved = json.loads(sess_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["csrf"], "cli-csrf-123")
+            self.assertEqual(saved["username"], "imported@example.com")
+            self.assertEqual(saved["base_url"], "https://pc-api.empower-retirement.com")
+
+    def test_interactive_login_multiauth_empower_provider_prints_import_guidance(self):
+        from empower_personal_dashboard.cli import interactive_login
+        from empower_personal_dashboard.client import EmpowerDashboardClient
+        from empower_personal_dashboard.exceptions import RequireTwoFactorException
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess_path = Path(tmpdir).resolve() / "session.json"
+            client = EmpowerDashboardClient(session_file=sess_path, mock_mode=False)
+            err = io.StringIO()
+            with patch.object(
+                client,
+                "login",
+                side_effect=RequireTwoFactorException(
+                    "Empower unified login (authProvider=EMPOWER) requires interactive MFA in a browser. "
+                    "Sign in at https://www.empower.com/ and import the session with 'empower --import-curl <file>'."
+                ),
+            ), patch("sys.stderr", err):
+                ret = interactive_login(
+                    client=client,
+                    session_file=sess_path,
+                    cli_email="user@example.com",
+                    cli_password="synthetic-password",
+                )
+            self.assertEqual(ret, 1)
+            self.assertIn("import-curl", err.getvalue())
+
+    def test_import_curl_stdin_unauthenticated_and_network_error(self):
+        import requests
+        from empower_personal_dashboard.cli import import_curl_session
+        from empower_personal_dashboard.client import EmpowerDashboardClient
+
+        curl_text = (
+            "curl 'https://pc-api.empower-retirement.com/api/login/querySession' "
+            "-b 'JSESSIONID=s1' --data-raw 'csrf=c1'"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess_path = Path(tmpdir).resolve() / "session.json"
+            client = EmpowerDashboardClient(session_file=sess_path, mock_mode=False)
+
+            err = io.StringIO()
+            with patch("sys.stdin", io.StringIO(curl_text)), patch.object(
+                client, "fetch", return_value={"spHeader": {"authLevel": "NONE"}}
+            ), patch("sys.stderr", err):
+                ret = import_curl_session(client, "-", sess_path)
+            self.assertEqual(ret, 1)
+            self.assertIn("not authenticated", err.getvalue())
+
+            err2 = io.StringIO()
+            with patch("sys.stdin", io.StringIO(curl_text)), patch.object(
+                client, "fetch", side_effect=requests.ConnectionError("offline")
+            ), patch("sys.stderr", err2):
+                ret2 = import_curl_session(client, "-", sess_path)
+            self.assertEqual(ret2, 1)
+            self.assertIn("Session import failed: offline", err2.getvalue())
+
+    def test_interactive_login_multiauth_redwood_success_and_2fa_and_keyring(self):
+        from empower_personal_dashboard.cli import interactive_login
+        from empower_personal_dashboard.client import EmpowerDashboardClient
+        from empower_personal_dashboard.exceptions import LoginFailedException, RequireTwoFactorException
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sess_path = Path(tmpdir).resolve() / "session.json"
+            client = EmpowerDashboardClient(session_file=sess_path, mock_mode=False)
+            with patch.object(client, "login", return_value={"spHeader": {"authLevel": "SESSION_AUTHENTICATED"}}), patch(
+                "empower_personal_dashboard.cli.resolve_password", side_effect=LoginFailedException("no helper")
+            ), patch("empower_personal_dashboard.cli._prompt_for_password", return_value="prompted-pw"), patch(
+                "empower_personal_dashboard.cli.set_password_in_keyring"
+            ) as mock_set_kr:
+                ret = interactive_login(
+                    client=client,
+                    session_file=sess_path,
+                    cli_email="user@example.com",
+                    cli_set_keyring=True,
+                )
+            self.assertEqual(ret, 0)
+            mock_set_kr.assert_called_once_with(username="user@example.com", password="prompted-pw")
+
+            with patch.object(
+                client, "login", side_effect=RequireTwoFactorException("2FA required")
+            ), patch.object(client, "request_2fa_challenge") as mock_req, patch.object(
+                client, "submit_2fa_code"
+            ) as mock_sub, patch("builtins.input", side_effect=["S", "123456"]):
+                ret2 = interactive_login(
+                    client=client,
+                    session_file=sess_path,
+                    cli_email="user@example.com",
+                    cli_password="pw",
+                )
+            self.assertEqual(ret2, 0)
+            mock_req.assert_called_once_with(mode="SMS")
+            mock_sub.assert_called_once_with(code="123456", mode="SMS")
+
+    def test_set_keyring_continues_to_import_curl(self):
+        from empower_personal_dashboard.cli import main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            curl_file = root / "empower.curl"
+            curl_file.write_text(
+                "curl 'https://pc-api.empower-retirement.com/api/login/querySession' "
+                "-b 'JSESSIONID=s1' --data-raw 'csrf=c1'",
+                encoding="utf-8",
+            )
+            sess_path = root / "session.json"
+            with patch(
+                "sys.argv",
+                [
+                    "empower",
+                    "--set-keyring",
+                    "--email",
+                    "user@example.com",
+                    "--import-curl",
+                    str(curl_file),
+                    "--session-file",
+                    str(sess_path),
+                ],
+            ), patch("empower_personal_dashboard.cli.handle_set_keyring", return_value=0) as mock_kr, patch(
+                "empower_personal_dashboard.cli.import_curl_session", return_value=0
+            ) as mock_imp:
+                ret = main()
+            self.assertEqual(ret, 0)
+            mock_kr.assert_called_once()
+            mock_imp.assert_called_once()
 
 
 if __name__ == "__main__":
