@@ -47,7 +47,9 @@ UNIFIED_AUTH_BASE_URL = "https://ira.empower-retirement.com"
 _SESSION_RESTORABLE_BASE_URLS = frozenset({LEGACY_BASE_URL, MIGRATED_BASE_URL})
 _TRUSTED_TOKEN_HOSTS = frozenset({"pc-api.empower-retirement.com", "home.personalcapital.com"})
 # Device-recognition cookies that /page/login/goHome may emit as empty values.
-_PRESERVED_AUTH_COOKIES = frozenset({"REMEMBER_ME_COOKIE", "PMData"})
+_PRESERVED_AUTH_COOKIES = frozenset(
+    {"REMEMBER_ME_COOKIE", "PMData", "PM-INDID-TOKEN", "PM-PLAN-TOKEN", "PM-ACCU-TOKEN"}
+)
 DEFAULT_SESSION_FILE = Path.home() / ".empower_personal_dashboard_session.json"
 CSRF_REGEX = re.compile(r"window\.csrf\s*=\s*['\"]([^'\"]+)['\"]")
 
@@ -219,6 +221,8 @@ class EmpowerDashboardClient:
         self.csrf: str = ""
         self.device_fingerprint: str = ""
         self._auth_flow: str = "legacy"
+        self._multiauth_authenticated: bool = False
+        self._empower_accu: str = "MYERIRA"
         self.username: Optional[str] = (
             clean_api_text(username)
             if username
@@ -299,6 +303,11 @@ class EmpowerDashboardClient:
                     "accesstoken",
                     "refreshtoken",
                     "samltoken",
+                    "samlresponse",
+                    "verificationcode",
+                    "deliveryoption",
+                    "deliverymask",
+                    "originalvalue",
                     "secret",
                     "cvv",
                 ):
@@ -483,14 +492,20 @@ class EmpowerDashboardClient:
             payload.update(data)
 
         resp = self.post(endpoint, payload)
-        if resp.status_code == 401:
-            reauth_res = self._attempt_auto_reauth(endpoint, data, "HTTP 401 Unauthorized", 401)
+        if resp.status_code in (401, 403):
+            err_label = "HTTP 401 Unauthorized" if resp.status_code == 401 else "HTTP 403"
+            reauth_res = self._attempt_auto_reauth(endpoint, data, err_label, resp.status_code)
             if reauth_res is not None:
                 return reauth_res
+            msg = (
+                f"HTTP 401 Unauthorized from {endpoint}"
+                if resp.status_code == 401
+                else f"HTTP 403 from {endpoint}"
+            )
             raise SessionExpiredError(
-                f"HTTP 401 Unauthorized from {endpoint}",
-                status_code=401,
-                error_code=401,
+                msg,
+                status_code=resp.status_code,
+                error_code=resp.status_code,
                 response_body=resp.text,
             )
 
@@ -548,7 +563,7 @@ class EmpowerDashboardClient:
                     raise
                 except Exception as e:
                     self.logger.warning("Automatic re-authentication failed: %s", e)
-                    status = 401 if err_code == 401 else 200
+                    status = err_code if err_code in (401, 403) else 200
                     raise SessionExpiredError(
                         f"Session expired ({err_msg}); automatic re-authentication failed: {e}",
                         status_code=status,
@@ -686,25 +701,137 @@ class EmpowerDashboardClient:
             return "/credential/authenticateToken"
         return default_ep
 
-    def _authenticate_multiauth_empower(self, auth_json: Dict[str, Any], fp_payload: Dict[str, Any]) -> None:
-        """Probe the unified EMPOWER token exchange host and guide browser import when MFA is required."""
-        ira_url = f"{UNIFIED_AUTH_BASE_URL}/participant-web-services/rest/nonauth/authenticateToken"
+    def _fingerprint_payload(self) -> Dict[str, Any]:
+        """Return standard MultiAuth device metadata fields for this install."""
+        return {
+            "deviceFingerPrint": self._ensure_device_fingerprint(),
+            "userAgent": DEFAULT_HEADERS["User-Agent"],
+            "language": "en-US",
+            "hasLiedLanguages": False,
+            "hasLiedResolution": False,
+            "hasLiedOs": False,
+            "hasLiedBrowser": False,
+        }
+
+    def _ira_headers(self, *, json_body: bool = False, referer_path: str = "/participant/") -> Dict[str, str]:
+        """Build headers for unified Empower REST calls on ira.empower-retirement.com."""
         headers = DEFAULT_HEADERS.copy()
         headers["Origin"] = UNIFIED_AUTH_BASE_URL
-        headers["Referer"] = f"{UNIFIED_AUTH_BASE_URL}/participant/"
-        headers["Content-Type"] = "application/json"
+        headers["Referer"] = f"{UNIFIED_AUTH_BASE_URL}{referer_path}"
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        for cookie in self.session.cookies:
+            domain = (cookie.domain or "").lower()
+            if "empower-retirement.com" not in domain or not cookie.value:
+                continue
+            if cookie.name == "X-CSRF-TOKEN":
+                headers["X-CSRF-TOKEN"] = cookie.value
+            elif cookie.name == "site_tok":
+                headers["site_tok"] = cookie.value
+        return headers
+
+    def _exchange_epw_saml_for_pc_session(self, username: Optional[str] = None) -> Dict[str, Any]:
+        """Exchange an authenticated ira.empower-retirement.com session for a pc-api session via SAML2."""
+        epw_url = f"{UNIFIED_AUTH_BASE_URL}/participant-web-services/rest/home/getEPWToken"
+        try:
+            epw_resp = self.session.get(
+                epw_url,
+                headers=self._ira_headers(referer_path="/dashboard/"),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as e:
+            raise LoginFailedException(f"Failed to reach EPW token endpoint: {e}") from e
+        if epw_resp.status_code != 200:
+            raise LoginFailedException(
+                f"Failed to reach EPW token endpoint ({self._format_http_error(epw_resp, '/participant-web-services/rest/home/getEPWToken')})",
+                status_code=epw_resp.status_code,
+            )
+        try:
+            epw_json = epw_resp.json()
+        except ValueError as e:
+            raise LoginFailedException(f"Malformed response from EPW token endpoint: {e}") from e
+        epw_data = epw_json.get("data") if isinstance(epw_json, dict) and isinstance(epw_json.get("data"), dict) else {}
+        saml_token = epw_data.get("samlToken") or (epw_json.get("samlToken") if isinstance(epw_json, dict) else None)
+        if not isinstance(saml_token, str) or not saml_token.strip():
+            raise LoginFailedException("EPW token endpoint did not return a samlToken.")
+
+        post_origin = epw_data.get("postOriginUrl")
+        if isinstance(post_origin, str) and post_origin.strip():
+            candidate = post_origin.strip().rstrip("/")
+            if candidate in _SESSION_RESTORABLE_BASE_URLS:
+                self.base_url = candidate
+                self.api_endpoint = f"{self.base_url}/api"
+
+        saml_endpoint = "/empower/sso/saml2"
+        saml_url = f"{self.api_endpoint}{saml_endpoint}"
+        saml_payload = {
+            "SAMLResponse": saml_token,
+            "apiClient": "WEB",
+            "lastServerChangeId": "-1",
+        }
+        saml_headers = self._post_headers(csrf="")
+        self._log_debug(
+            f"HTTP POST {saml_url}\n{json.dumps({'data': self._sanitize_payload(saml_payload), 'headers': saml_headers}, indent=2)}"
+        )
+        try:
+            saml_resp = self.session.post(
+                saml_url,
+                data=saml_payload,
+                headers=saml_headers,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as e:
+            raise LoginFailedException(f"Failed to reach SAML2 SSO endpoint: {e}") from e
+        if saml_resp.status_code != 200:
+            raise LoginFailedException(
+                f"Failed to reach SAML2 SSO endpoint ({self._format_http_error(saml_resp, saml_endpoint)})",
+                status_code=saml_resp.status_code,
+            )
+        try:
+            res_json = saml_resp.json()
+        except ValueError as e:
+            raise LoginFailedException(f"Malformed response from SAML2 SSO endpoint: {e}") from e
+        sp_header, _ = self._validate_login_response(res_json, "SAML2 SSO endpoint")
+        if not sp_header.get("success", False):
+            errors = sp_header.get("errors", [])
+            err_msg = "SAML2 SSO exchange failed"
+            err_code = None
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                err_msg = errors[0].get("message", err_msg)
+                err_code = errors[0].get("code")
+            raise LoginFailedException(f"Authentication failed: {err_msg}", error_code=err_code)
+
+        if sp_header.get("csrf"):
+            self.csrf = sp_header["csrf"]
+        raw_user = sp_header.get("username") or username or self.username
+        self.username = clean_api_text(raw_user) if raw_user else None
+        self._auth_flow = "multiauth_empower"
+        self._multiauth_authenticated = True
+        return res_json
+
+    def _authenticate_multiauth_empower(
+        self, auth_json: Dict[str, Any], fp_payload: Dict[str, Any], username: str
+    ) -> Dict[str, Any]:
+        """Authenticate an EMPOWER unified account on ira.empower-retirement.com and exchange SAML2."""
+        ira_url = f"{UNIFIED_AUTH_BASE_URL}/participant-web-services/rest/nonauth/authenticateToken"
+        self._empower_accu = str(auth_json.get("accuCode") or "MYERIRA")
         payload = dict(fp_payload)
         payload.update(
             {
                 "idToken": auth_json["idToken"],
                 "flowName": "mfa",
-                "accu": auth_json.get("accuCode") or "MYERIRA",
+                "accu": self._empower_accu,
                 "requestSrc": "empower_browser",
                 "authProvider": "EMPOWER",
             }
         )
         try:
-            resp = self.session.post(ira_url, json=payload, headers=headers, timeout=self.timeout)
+            resp = self.session.post(
+                ira_url,
+                json=payload,
+                headers=self._ira_headers(json_body=True, referer_path="/participant/"),
+                timeout=self.timeout,
+            )
         except requests.RequestException as e:
             raise LoginFailedException(f"Failed to reach unified login endpoint: {e}") from e
         if resp.status_code != 200:
@@ -716,29 +843,156 @@ class EmpowerDashboardClient:
             data = resp.json()
         except ValueError as e:
             raise LoginFailedException(f"Malformed response from unified login endpoint: {e}") from e
+        if isinstance(data, dict) and data.get("status") == "FAIL":
+            reason = self._extract_json_error_summary(resp) or "Unified sign-in rejected"
+            raise LoginFailedException(f"Authentication failed: {reason}")
         state = str(data.get("state") or "") if isinstance(data, dict) else ""
-        if state in ("ACTIVATION_CODE_INFO", "TOTP_CHECK_DEVICE"):
+        if state in ("", "AUTHENTICATED", "FULLY_AUTHENTICATED"):
+            return self._exchange_epw_saml_for_pc_session(username=username)
+        if state == "ACTIVATION_CODE_INFO":
+            self._auth_flow = "multiauth_empower"
+            self.username = clean_api_text(username) if username else self.username
+            raise RequireTwoFactorException("Two-factor authentication required for this device.")
+        if state == "TOTP_CHECK_DEVICE":
             raise RequireTwoFactorException(
-                "Empower unified login (authProvider=EMPOWER) requires interactive MFA in a browser. "
-                "Sign in at https://www.empower.com/ and import the session with 'empower --import-curl <file>'."
+                "Empower unified login (authProvider=EMPOWER, state=TOTP_CHECK_DEVICE) requires interactive "
+                "TOTP MFA in a browser. Sign in at https://www.empower.com/ and import the session with "
+                "'empower --import-curl <file>'."
             )
         raise LoginFailedException(
             f"Unified Empower login (authProvider=EMPOWER) returned state={state!r} without a Personal Dashboard "
             "session; sign in in a browser and import the session with 'empower --import-curl <file>'."
         )
 
+    def _request_empower_2fa_challenge(self, mode_upper: str) -> Dict[str, Any]:
+        """Fetch MFA delivery options on ira.empower-retirement.com and dispatch an activation code."""
+        options_url = f"{UNIFIED_AUTH_BASE_URL}/participant-web-services/rest/partialauth/mfa/deliveryOptions"
+        try:
+            opt_resp = self.session.get(
+                options_url,
+                params={"flowName": "mfa"},
+                headers=self._ira_headers(referer_path="/participant/"),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as e:
+            raise EmpowerError(f"Failed to fetch 2FA delivery options: {e}") from e
+        if opt_resp.status_code != 200:
+            raise EmpowerError(
+                f"Failed to fetch 2FA delivery options ({self._format_http_error(opt_resp, '/participant-web-services/rest/partialauth/mfa/deliveryOptions')})",
+                status_code=opt_resp.status_code,
+            )
+        try:
+            opt_json = opt_resp.json()
+        except ValueError as e:
+            raise EmpowerError(f"Malformed 2FA delivery options response: {e}") from e
+        delivery_set = opt_json.get("deliverySet") if isinstance(opt_json, dict) else None
+        if not isinstance(delivery_set, list) or not delivery_set:
+            raise EmpowerError("No 2FA delivery options returned by Empower.")
+
+        preferred_prefixes = (
+            ("sms",) if mode_upper == "SMS" else ("voice",) if mode_upper == "PHONE" else ("email",)
+        )
+        matched_option = ""
+        channels: List[str] = []
+        for entry in delivery_set:
+            if not isinstance(entry, dict):
+                continue
+            raw_type = str(entry.get("deliveryType") or "")
+            if not raw_type:
+                continue
+            prefix = raw_type.split(":", 1)[0].strip().lower()
+            if prefix and prefix not in channels:
+                channels.append(prefix)
+            if not matched_option and prefix in preferred_prefixes:
+                matched_option = raw_type
+        if not matched_option and mode_upper == "PHONE":
+            for entry in delivery_set:
+                if isinstance(entry, dict):
+                    raw_type = str(entry.get("deliveryType") or "")
+                    if raw_type.lower().startswith("sms:"):
+                        matched_option = raw_type
+                        break
+        if not matched_option:
+            available = ", ".join(channels) if channels else "none"
+            raise EmpowerError(
+                f"2FA delivery mode {mode_upper} is not available for this account (available: {available})."
+            )
+
+        send_url = (
+            f"{UNIFIED_AUTH_BASE_URL}/participant-web-services/rest/partialauth/mfa/createAndDeliverActivationCode"
+        )
+        send_payload = {
+            "deliveryOption": matched_option,
+            "accu": self._empower_accu or "MYERIRA",
+        }
+        self._log_debug(
+            f"HTTP POST {send_url}\n{json.dumps({'json': self._sanitize_payload(send_payload)}, indent=2)}"
+        )
+        try:
+            send_resp = self.session.post(
+                send_url,
+                json=send_payload,
+                headers=self._ira_headers(json_body=True, referer_path="/participant/"),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as e:
+            raise EmpowerError(f"Failed to send 2FA challenge: {e}") from e
+        if send_resp.status_code != 200:
+            raise EmpowerError(
+                f"2FA challenge error ({self._format_http_error(send_resp, '/participant-web-services/rest/partialauth/mfa/createAndDeliverActivationCode')})",
+                status_code=send_resp.status_code,
+            )
+        try:
+            send_json = send_resp.json()
+        except ValueError:
+            send_json = {}
+        if isinstance(send_json, dict) and send_json.get("status") == "FAIL":
+            reason = self._extract_json_error_summary(send_resp) or "Failed to deliver 2FA code"
+            raise EmpowerError(f"2FA challenge error: {reason}")
+        return {"spHeader": {"success": True, "csrf": self.csrf}}
+
+    def _submit_empower_2fa_code(self, code: str) -> Dict[str, Any]:
+        """Verify an EMPOWER MFA activation code with rememberDevice=True and exchange SAML2."""
+        verify_url = f"{UNIFIED_AUTH_BASE_URL}/participant-web-services/rest/partialauth/mfa/verifycode"
+        payload = dict(self._fingerprint_payload())
+        payload.update(
+            {
+                "verificationCode": code.strip(),
+                "rememberDevice": True,
+                "flowName": "mfa",
+            }
+        )
+        self._log_debug(
+            f"HTTP POST {verify_url}\n{json.dumps({'json': self._sanitize_payload(payload)}, indent=2)}"
+        )
+        try:
+            verify_resp = self.session.post(
+                verify_url,
+                json=payload,
+                headers=self._ira_headers(json_body=True, referer_path="/participant/"),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as e:
+            raise LoginFailedException(f"Failed to verify 2FA code: {e}") from e
+        if verify_resp.status_code != 200:
+            raise LoginFailedException(
+                f"2FA verification failed ({self._format_http_error(verify_resp, '/participant-web-services/rest/partialauth/mfa/verifycode')})",
+                status_code=verify_resp.status_code,
+            )
+        try:
+            verify_json = verify_resp.json()
+        except ValueError as e:
+            raise LoginFailedException(f"Malformed response from 2FA verification endpoint: {e}") from e
+        if isinstance(verify_json, dict) and (verify_json.get("status") == "FAIL" or verify_json.get("errors") is True):
+            reason = self._extract_json_error_summary(verify_resp) or "Invalid verification code"
+            raise LoginFailedException(f"2FA verification failed: {reason}")
+        return self._exchange_epw_saml_for_pc_session(username=self.username)
+
     def _authenticate_multiauth(self, username: str, password: str) -> Dict[str, Any]:
         """Authenticate via Empower's current MultiAuth endpoint (/api/auth/multiauth/noauth/authenticate)."""
+        self._multiauth_authenticated = False
         bootstrap_csrf = self._get_csrf_from_homepage(merge_cookies=True) or ""
-        fp_payload: Dict[str, Any] = {
-            "deviceFingerPrint": self._ensure_device_fingerprint(),
-            "userAgent": DEFAULT_HEADERS["User-Agent"],
-            "language": "en-US",
-            "hasLiedLanguages": False,
-            "hasLiedResolution": False,
-            "hasLiedOs": False,
-            "hasLiedBrowser": False,
-        }
+        fp_payload = self._fingerprint_payload()
         auth_payload = dict(fp_payload)
         auth_payload.update(
             {
@@ -777,7 +1031,7 @@ class EmpowerDashboardClient:
 
         auth_provider = str(auth_json.get("authProvider") or "").upper()
         if auth_provider == "EMPOWER":
-            self._authenticate_multiauth_empower(auth_json, fp_payload)
+            return self._authenticate_multiauth_empower(auth_json, fp_payload, username)
 
         token_endpoint = self._resolve_redwood_token_endpoint(auth_json.get("destinationUrl"))
         try:
@@ -803,6 +1057,7 @@ class EmpowerDashboardClient:
         auth_level = sp_header.get("authLevel", "")
         if sp_header.get("success", False) and auth_level == "SESSION_AUTHENTICATED":
             self._auth_flow = "multiauth"
+            self._multiauth_authenticated = True
             return res_json
 
         errors = sp_header.get("errors", [])
@@ -864,6 +1119,9 @@ class EmpowerDashboardClient:
         if self.mock_mode:
             return {"spHeader": {"success": True, "csrf": "mock-csrf-challenge"}}
 
+        if self._auth_flow == "multiauth_empower":
+            return self._request_empower_2fa_challenge(mode_upper)
+
         is_multiauth = self._auth_flow == "multiauth"
         if mode_upper in ("SMS", "PHONE"):
             endpoint = "/credential/challengeSmsFreemium" if is_multiauth else "/credential/challengeSms"
@@ -910,6 +1168,9 @@ class EmpowerDashboardClient:
             self.csrf = "mock-csrf-authed"
             return {"spHeader": {"success": True, "csrf": "mock-csrf-authed"}}
 
+        if self._auth_flow == "multiauth_empower":
+            return self._submit_empower_2fa_code(code)
+
         is_multiauth = self._auth_flow == "multiauth"
         if mode_upper in ("SMS", "PHONE"):
             endpoint = "/credential/authenticateSmsFreemium" if is_multiauth else "/credential/authenticateSms"
@@ -946,11 +1207,30 @@ class EmpowerDashboardClient:
 
         if sp_header.get("csrf"):
             self.csrf = sp_header["csrf"]
+        if is_multiauth:
+            self._multiauth_authenticated = True
 
         return res_json
 
     def authenticate_password(self, password: str, device_name: str = "Empower CLI Client") -> Dict[str, Any]:
         """Submit account password and bind device for persistent sessions."""
+        if (
+            not self.mock_mode
+            and self._multiauth_authenticated
+            and self._auth_flow in ("multiauth", "multiauth_empower")
+            and self.csrf
+        ):
+            return {
+                "spHeader": {
+                    "success": True,
+                    "authLevel": "SESSION_AUTHENTICATED",
+                    "status": "ACTIVE",
+                    "deviceName": device_name,
+                    "username": self.username or "",
+                    "csrf": self.csrf,
+                },
+                "spData": {},
+            }
         if self.mock_mode:
             self.csrf = "mock-csrf-token"
             return {
@@ -1356,7 +1636,7 @@ class EmpowerDashboardClient:
             if isinstance(raw_fp, str) and raw_fp.strip():
                 self.device_fingerprint = raw_fp.strip()
             raw_flow = data.get("auth_flow")
-            if raw_flow in ("legacy", "multiauth"):
+            if raw_flow in ("legacy", "multiauth", "multiauth_empower"):
                 self._auth_flow = raw_flow
             raw_username = data.get("username")
             if isinstance(raw_username, str) and not self.username:

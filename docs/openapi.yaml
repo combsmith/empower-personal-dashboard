@@ -6,7 +6,7 @@ info:
     Models the upstream RPC-over-HTTP wire protocol and canonical financial domain models for linked bank, credit, loan, and investment accounts.
 
     All data models and examples adhere strictly to the project's Zero-PII mandate using synthetic test benchmarks.
-  version: 0.9.0
+  version: 0.9.1
   contact:
     name: Empower Personal Dashboard Contributors
     url: https://github.com/combsmith/empower-personal-dashboard
@@ -113,6 +113,46 @@ paths:
       responses:
         '200':
           description: Token exchange result envelope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RpcEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /empower/sso/saml2:
+    post:
+      summary: Exchange unified EMPOWER SAML2 assertion for a Personal Dashboard session
+      description: |-
+        Exchanges a SAML2 token obtained from ``ira.empower-retirement.com``
+        (``/participant-web-services/rest/home/getEPWToken``) for an authenticated
+        ``pc-api.empower-retirement.com`` session cookie and CSRF token.
+      operationId: empowerSsoSaml2
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - SAMLResponse
+                - apiClient
+                - lastServerChangeId
+              properties:
+                SAMLResponse:
+                  type: string
+                apiClient:
+                  type: string
+                  example: WEB
+                lastServerChangeId:
+                  type: string
+                  example: "-1"
+      responses:
+        '200':
+          description: SAML2 SSO session exchange result envelope.
           content:
             application/json:
               schema:

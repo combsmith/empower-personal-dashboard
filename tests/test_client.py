@@ -2624,7 +2624,7 @@ class TestMultiAuthAndMigratedHost(unittest.TestCase):
 
     @patch("requests.Session.get")
     @patch("requests.Session.post")
-    def test_login_multiauth_empower_provider_guides_browser_import(self, mock_post, mock_get):
+    def test_login_multiauth_empower_provider_requires_cli_mfa_and_totp_guides_import(self, mock_post, mock_get):
         mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
         auth_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
         auth_resp.json.return_value = {
@@ -2639,8 +2639,17 @@ class TestMultiAuthAndMigratedHost(unittest.TestCase):
 
         with self.assertRaises(RequireTwoFactorException) as ctx:
             self.client.login("user@example.com", "synthetic-password")
-        self.assertIn("import-curl", str(ctx.exception))
+        self.assertNotIn("import-curl", str(ctx.exception))
+        self.assertEqual(self.client._auth_flow, "multiauth_empower")
+        self.assertEqual(self.client.username, "user@example.com")
         self.assertIn("ira.empower-retirement.com", mock_post.call_args_list[1][0][0])
+
+        ira_totp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_totp.json.return_value = {"state": "TOTP_CHECK_DEVICE"}
+        mock_post.side_effect = [auth_resp, ira_totp]
+        with self.assertRaises(RequireTwoFactorException) as ctx_totp:
+            self.client.login("user@example.com", "synthetic-password")
+        self.assertIn("--import-curl", str(ctx_totp.exception))
 
     @patch("requests.Session.get")
     @patch("requests.Session.post")
@@ -2939,6 +2948,307 @@ class TestMultiAuthAndMigratedHost(unittest.TestCase):
         self.assertEqual(res["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
         self.assertEqual(self.client.csrf, "rotated-csrf")
         self.assertTrue(mock_post.call_args.args[0].endswith("/login/querySession"))
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_login_multiauth_empower_remembered_exchanges_epw_saml2(self, mock_post, mock_get):
+        boot_resp = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        epw_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        epw_resp.json.return_value = {
+            "data": {
+                "samlToken": "saml-sample",
+                "postOriginUrl": "https://evil.example",
+            }
+        }
+        mock_get.side_effect = [boot_resp, epw_resp]
+
+        auth_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_resp.json.return_value = {
+            "success": True,
+            "idToken": "token-emp",
+            "authProvider": "EMPOWER",
+            "accuCode": "MYERIRA",
+        }
+        ira_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_resp.json.return_value = {"state": "AUTHENTICATED"}
+        saml_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        saml_resp.json.return_value = {
+            "spHeader": {
+                "success": True,
+                "authLevel": "SESSION_AUTHENTICATED",
+                "csrf": "saml-csrf",
+                "username": "user@example.com",
+            },
+            "spData": {},
+        }
+        mock_post.side_effect = [auth_resp, ira_resp, saml_resp]
+
+        res = self.client.login("user@example.com", "synthetic-password")
+
+        self.assertEqual(res["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
+        self.assertEqual(self.client.csrf, "saml-csrf")
+        self.assertEqual(self.client._auth_flow, "multiauth_empower")
+        self.assertEqual(self.client.base_url, "https://pc-api.empower-retirement.com")
+        self.assertTrue(mock_get.call_args_list[1][0][0].endswith("/participant-web-services/rest/home/getEPWToken"))
+        saml_call = mock_post.call_args_list[2]
+        self.assertEqual(saml_call[0][0], "https://pc-api.empower-retirement.com/api/empower/sso/saml2")
+        self.assertEqual(
+            saml_call.kwargs["data"],
+            {"SAMLResponse": "saml-sample", "apiClient": "WEB", "lastServerChangeId": "-1"},
+        )
+        self.assertNotIn("X-CSRF", saml_call.kwargs["headers"])
+
+        # Round-trip auth_flow="multiauth_empower" through session save/load
+        self.client.save_session(self.session_file)
+        reloaded = EmpowerDashboardClient(session_file=self.session_file, mock_mode=False)
+        self.assertEqual(reloaded._auth_flow, "multiauth_empower")
+
+        # Subsequent authenticate_password() call is idempotent without network POST
+        mock_post.reset_mock()
+        pw_res = self.client.authenticate_password("synthetic-password")
+        self.assertEqual(pw_res["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
+        mock_post.assert_not_called()
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_empower_provider_cli_mfa_sms_phone_and_unavailable_channel(self, mock_post, mock_get):
+        self.client._auth_flow = "multiauth_empower"
+        self.client._empower_accu = "MYERIRA"
+        self.client.username = "user@example.com"
+        self.client.session.cookies.set(
+            "X-CSRF-TOKEN", "ira-csrf-tok", domain="ira.empower-retirement.com", path="/"
+        )
+        self.client.session.cookies.set(
+            "site_tok", "ira-site-tok", domain="ira.empower-retirement.com", path="/"
+        )
+
+        delivery_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        delivery_resp.json.return_value = {
+            "deliverySet": [
+                {"deliveryType": "sms:+1******0100", "deliveryMask": "***0100"},
+                {"deliveryType": "voice:+1******0100", "deliveryMask": "***0100"},
+            ]
+        }
+        epw_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        epw_resp.json.return_value = {
+            "data": {
+                "samlToken": "saml-sample",
+                "postOriginUrl": "https://pc-api.empower-retirement.com",
+            }
+        }
+        mock_get.side_effect = [delivery_resp, delivery_resp, delivery_resp, epw_resp]
+
+        send_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        send_resp.json.return_value = {"status": "SUCCESS"}
+        verify_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        verify_resp.json.return_value = {"errors": False, "state": "AUTHENTICATED"}
+        saml_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        saml_resp.json.return_value = {
+            "spHeader": {
+                "success": True,
+                "authLevel": "SESSION_AUTHENTICATED",
+                "csrf": "post-mfa-csrf",
+                "username": "user@example.com",
+            },
+            "spData": {},
+        }
+        mock_post.side_effect = [send_resp, send_resp, verify_resp, saml_resp]
+
+        # Unavailable EMAIL channel raises EmpowerError naming only channels, never masked phone numbers
+        with self.assertRaises(EmpowerError) as ctx:
+            self.client.request_2fa_challenge(mode="EMAIL")
+        self.assertIn("sms", str(ctx.exception))
+        self.assertIn("voice", str(ctx.exception))
+        self.assertNotIn("0100", str(ctx.exception))
+
+        # SMS channel selects sms:... and forwards ira X-CSRF-TOKEN / site_tok headers
+        res_sms = self.client.request_2fa_challenge(mode="SMS")
+        self.assertTrue(res_sms["spHeader"]["success"])
+        sms_call = mock_post.call_args_list[0]
+        self.assertTrue(sms_call[0][0].endswith("/participant-web-services/rest/partialauth/mfa/createAndDeliverActivationCode"))
+        self.assertEqual(sms_call.kwargs["json"], {"deliveryOption": "sms:+1******0100", "accu": "MYERIRA"})
+        self.assertEqual(sms_call.kwargs["headers"]["X-CSRF-TOKEN"], "ira-csrf-tok")
+        self.assertEqual(sms_call.kwargs["headers"]["site_tok"], "ira-site-tok")
+
+        # PHONE channel selects voice:...
+        self.client.request_2fa_challenge(mode="PHONE")
+        self.assertEqual(
+            mock_post.call_args_list[1].kwargs["json"],
+            {"deliveryOption": "voice:+1******0100", "accu": "MYERIRA"},
+        )
+
+        # submit_2fa_code verifies with rememberDevice=True then exchanges SAML2
+        res_sub = self.client.submit_2fa_code("123456", mode="SMS")
+        self.assertEqual(res_sub["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
+        verify_call = mock_post.call_args_list[2]
+        self.assertTrue(verify_call[0][0].endswith("/participant-web-services/rest/partialauth/mfa/verifycode"))
+        self.assertEqual(verify_call.kwargs["json"]["verificationCode"], "123456")
+        self.assertTrue(verify_call.kwargs["json"]["rememberDevice"])
+        self.assertEqual(verify_call.kwargs["json"]["flowName"], "mfa")
+        self.assertEqual(self.client.csrf, "post-mfa-csrf")
+        self.assertTrue(self.client._multiauth_authenticated)
+
+        # Subsequent authenticate_password() returns idempotently without POSTing
+        before_count = mock_post.call_count
+        pw_res = self.client.authenticate_password("synthetic-password")
+        self.assertEqual(pw_res["spHeader"]["authLevel"], "SESSION_AUTHENTICATED")
+        self.assertEqual(mock_post.call_count, before_count)
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_empower_provider_error_paths_and_phone_fallback(self, mock_post, mock_get):
+        self.client._auth_flow = "multiauth_empower"
+        self.client._empower_accu = "MYERIRA"
+
+        # deliveryOptions HTTP 500
+        mock_get.return_value = MagicMock(status_code=500, headers={"Content-Type": "text/plain"}, text="err")
+        with self.assertRaises(EmpowerError):
+            self.client.request_2fa_challenge(mode="SMS")
+
+        # deliveryOptions malformed JSON
+        bad_deliv = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        bad_deliv.json.side_effect = ValueError("bad json")
+        mock_get.return_value = bad_deliv
+        with self.assertRaises(EmpowerError):
+            self.client.request_2fa_challenge(mode="SMS")
+
+        # deliveryOptions empty deliverySet
+        empty_deliv = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        empty_deliv.json.return_value = {"deliverySet": []}
+        mock_get.return_value = empty_deliv
+        with self.assertRaises(EmpowerError):
+            self.client.request_2fa_challenge(mode="SMS")
+
+        # PHONE falls back to sms:... when no voice option is present; send fails with HTTP 500 and FAIL
+        sms_only = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        sms_only.json.return_value = {"deliverySet": [{"deliveryType": "sms:+1******0100"}]}
+        mock_get.return_value = sms_only
+        mock_post.return_value = MagicMock(status_code=500, headers={"Content-Type": "text/plain"}, text="err")
+        with self.assertRaises(EmpowerError):
+            self.client.request_2fa_challenge(mode="PHONE")
+        self.assertEqual(
+            mock_post.call_args.kwargs["json"],
+            {"deliveryOption": "sms:+1******0100", "accu": "MYERIRA"},
+        )
+
+        send_fail = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        send_fail.json.return_value = {"status": "FAIL", "error": {"code": "mfa_err", "message": "Denied"}}
+        mock_post.return_value = send_fail
+        with self.assertRaises(EmpowerError):
+            self.client.request_2fa_challenge(mode="SMS")
+
+        # verifycode HTTP 400, status FAIL, and errors=True
+        mock_post.return_value = MagicMock(status_code=400, headers={"Content-Type": "text/plain"}, text="bad")
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        v_fail = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        v_fail.json.return_value = {"status": "FAIL", "error": {"code": "bad_code", "message": "Invalid"}}
+        mock_post.return_value = v_fail
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        v_errs = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        v_errs.json.return_value = {"errors": True}
+        mock_post.return_value = v_errs
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        # SAML2 exchange error paths: getEPWToken HTTP 500, malformed JSON, missing samlToken
+        v_ok = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        v_ok.json.return_value = {"errors": False}
+        mock_post.return_value = v_ok
+        mock_get.return_value = MagicMock(status_code=500, headers={"Content-Type": "text/plain"}, text="err")
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        bad_epw = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        bad_epw.json.side_effect = ValueError("bad json")
+        mock_get.return_value = bad_epw
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        no_tok_epw = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        no_tok_epw.json.return_value = {"data": {}}
+        mock_get.return_value = no_tok_epw
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        # /empower/sso/saml2 HTTP 500, malformed JSON, spHeader.success=False
+        good_epw = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        good_epw.json.return_value = {"data": {"samlToken": "saml-sample"}}
+        mock_get.return_value = good_epw
+
+        mock_post.side_effect = [v_ok, MagicMock(status_code=500, headers={"Content-Type": "text/plain"}, text="err")]
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        bad_saml_json = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        bad_saml_json.json.side_effect = ValueError("bad json")
+        mock_post.side_effect = [v_ok, bad_saml_json]
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        fail_saml = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        fail_saml.json.return_value = {"spHeader": {"success": False, "errors": [{"code": 401, "message": "Rejected"}]}}
+        mock_post.side_effect = [v_ok, fail_saml]
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        # Non-auth authenticateToken status=FAIL
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        auth_emp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_emp.json.return_value = {"success": True, "idToken": "token-emp", "authProvider": "EMPOWER"}
+        ira_fail = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_fail.json.return_value = {"status": "FAIL", "error": {"code": "err", "message": "Denied"}}
+        mock_post.side_effect = [auth_emp, ira_fail]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+    def test_sanitize_and_preserve_empower_mfa_secrets_and_cookies(self):
+        sanitized = self.client._sanitize_payload({
+            "verificationCode": "123456",
+            "SAMLResponse": "saml-sample",
+            "deliveryOption": "sms:+1******0100",
+            "deliveryMask": "***0100",
+            "originalValue": "+15555550100",
+            "safe": "ok",
+        })
+        for key in ("verificationCode", "SAMLResponse", "deliveryOption", "deliveryMask", "originalValue"):
+            self.assertEqual(sanitized[key], "***REDACTED***")
+        self.assertEqual(sanitized["safe"], "ok")
+
+        for name in ("PM-INDID-TOKEN", "PM-PLAN-TOKEN", "PM-ACCU-TOKEN"):
+            self.client.session.cookies.set(name, f"keep-{name}", domain="ira.empower-retirement.com", path="/")
+        scratch = requests.cookies.RequestsCookieJar()
+        for name in ("PM-INDID-TOKEN", "PM-PLAN-TOKEN", "PM-ACCU-TOKEN"):
+            scratch.set(name, "overwrite-attempt", domain="ira.empower-retirement.com", path="/")
+        self.client._merge_bootstrap_cookies(scratch)
+        for name in ("PM-INDID-TOKEN", "PM-PLAN-TOKEN", "PM-ACCU-TOKEN"):
+            self.assertEqual(
+                self.client.session.cookies.get(name, domain="ira.empower-retirement.com"),
+                f"keep-{name}",
+            )
+
+    @patch.object(EmpowerDashboardClient, "reauthenticate")
+    @patch.object(EmpowerDashboardClient, "post")
+    def test_fetch_http_403_triggers_reauth_or_raises_session_expired(self, mock_post, mock_reauth):
+        forbidden = MagicMock(status_code=403, text="Forbidden")
+        self.client.password_provider = None
+        mock_post.return_value = forbidden
+        with self.assertRaises(SessionExpiredError) as ctx:
+            self.client.fetch("/newaccount/getAccounts")
+        self.assertEqual(ctx.exception.status_code, 403)
+        self.assertEqual(ctx.exception.error_code, 403)
+        mock_reauth.assert_not_called()
+
+        ok_resp = MagicMock(status_code=200, text="{}")
+        ok_resp.json.return_value = {"spHeader": {"success": True, "csrf": "new-csrf"}, "spData": {}}
+        mock_post.side_effect = [forbidden, ok_resp]
+        self.client.password_provider = MagicMock(return_value="pw")
+        res = self.client.fetch("/newaccount/getAccounts")
+        self.assertTrue(res["spHeader"]["success"])
+        mock_reauth.assert_called_once()
 
 
 if __name__ == "__main__":

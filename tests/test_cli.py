@@ -3002,7 +3002,7 @@ class TestImportCurlAndMultiAuthCli(unittest.TestCase):
             self.assertEqual(saved_cookies["JSESSIONID"], "cli-sess")
             self.assertEqual(saved_cookies["PMData"], "cli-pm")
 
-    def test_interactive_login_multiauth_empower_provider_prints_import_guidance(self):
+    def test_interactive_login_multiauth_empower_provider_mfa_and_totp_guidance(self):
         from empower_personal_dashboard.cli import interactive_login
         from empower_personal_dashboard.client import EmpowerDashboardClient
         from empower_personal_dashboard.exceptions import RequireTwoFactorException
@@ -3010,13 +3010,16 @@ class TestImportCurlAndMultiAuthCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             sess_path = Path(tmpdir).resolve() / "session.json"
             client = EmpowerDashboardClient(session_file=sess_path, mock_mode=False)
+
+            # TOTP_CHECK_DEVICE still prints --import-curl guidance
             err = io.StringIO()
             with patch.object(
                 client,
                 "login",
                 side_effect=RequireTwoFactorException(
-                    "Empower unified login (authProvider=EMPOWER) requires interactive MFA in a browser. "
-                    "Sign in at https://www.empower.com/ and import the session with 'empower --import-curl <file>'."
+                    "Empower unified login (authProvider=EMPOWER, state=TOTP_CHECK_DEVICE) requires interactive "
+                    "TOTP MFA in a browser. Sign in at https://www.empower.com/ and import the session with "
+                    "'empower --import-curl <file>'."
                 ),
             ), patch("sys.stderr", err):
                 ret = interactive_login(
@@ -3027,6 +3030,53 @@ class TestImportCurlAndMultiAuthCli(unittest.TestCase):
                 )
             self.assertEqual(ret, 1)
             self.assertIn("import-curl", err.getvalue())
+
+            # Full mocked HTTP CLI flow for authProvider=EMPOWER ACTIVATION_CODE_INFO
+            boot_resp = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+            delivery_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            delivery_resp.json.return_value = {
+                "deliverySet": [{"deliveryType": "sms:+1******0100"}]
+            }
+            epw_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            epw_resp.json.return_value = {"data": {"samlToken": "saml-sample"}}
+
+            auth_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            auth_resp.json.return_value = {
+                "success": True,
+                "idToken": "token-emp",
+                "authProvider": "EMPOWER",
+                "accuCode": "MYERIRA",
+            }
+            ira_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            ira_resp.json.return_value = {"state": "ACTIVATION_CODE_INFO"}
+            send_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            send_resp.json.return_value = {"status": "SUCCESS"}
+            verify_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            verify_resp.json.return_value = {"errors": False, "state": "AUTHENTICATED"}
+            saml_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            saml_resp.json.return_value = {
+                "spHeader": {
+                    "success": True,
+                    "authLevel": "SESSION_AUTHENTICATED",
+                    "csrf": "cli-emp-csrf",
+                    "username": "user@example.com",
+                },
+                "spData": {},
+            }
+
+            with patch("requests.Session.get", side_effect=[boot_resp, delivery_resp, epw_resp]), patch(
+                "requests.Session.post", side_effect=[auth_resp, ira_resp, send_resp, verify_resp, saml_resp]
+            ), patch("builtins.input", side_effect=["S", "123456"]):
+                ret2 = interactive_login(
+                    client=client,
+                    session_file=sess_path,
+                    cli_email="user@example.com",
+                    cli_password="synthetic-password",
+                )
+            self.assertEqual(ret2, 0)
+            saved = json.loads(sess_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["csrf"], "cli-emp-csrf")
+            self.assertEqual(saved["auth_flow"], "multiauth_empower")
 
     def test_import_curl_stdin_unauthenticated_and_network_error(self):
         import requests
