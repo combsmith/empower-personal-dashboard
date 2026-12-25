@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-25
+
+### Added
+- Native CLI 2FA and unattended SAML2 SSO session exchange for unified `authProvider=EMPOWER` accounts:
+  - `request_2fa_challenge()` fetches `/participant-web-services/rest/partialauth/mfa/deliveryOptions` and dispatches `/createAndDeliverActivationCode` on `ira.empower-retirement.com` when `state == "ACTIVATION_CODE_INFO"` (forwarding `X-CSRF-TOKEN` and `site_tok` cookies when present).
+  - `submit_2fa_code()` verifies codes at `/participant-web-services/rest/partialauth/mfa/verifycode` with `rememberDevice: true` and exchanges `getEPWToken` → `POST /api/empower/sso/saml2` for a `pc-api.empower-retirement.com` session.
+  - Remembered `EMPOWER` accounts (`AUTHENTICATED` / `FULLY_AUTHENTICATED` / empty `state`) complete unattended re-authentication directly via `getEPWToken` → `/api/empower/sso/saml2`.
+  - Persisted `auth_flow="multiauth_empower"` in version 2 session JSON and made `authenticate_password()` idempotent after a completed MultiAuth login.
+  - Documented `/empower/sso/saml2` in `docs/openapi.yaml`.
+
+### Fixed
+- Treat `HTTP 403` on authenticated `fetch()` calls (such as expired edge cookies) as `SessionExpiredError` so auto-reauth triggers instead of aborting with a generic `EmpowerError`.
+- Preserve `PM-INDID-TOKEN`, `PM-PLAN-TOKEN`, and `PM-ACCU-TOKEN` device cookies across auth bootstrap cookie merges.
+- Redact `verificationCode`, `SAMLResponse`, `deliveryOption`, `deliveryMask`, and `originalValue` in `_sanitize_payload()`.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added
@@ -176,7 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Authoritative OpenAPI 3.1 specification (`docs/openapi.yaml`) with Redocly CI linting and hermetic contract tests.
 - PyPI onboarding probe, build verification, and Trusted Publishing OIDC workflow.
 
-[Unreleased]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/combsmith/empower-personal-dashboard/compare/v0.6.0...v0.7.0
