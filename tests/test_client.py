@@ -3250,6 +3250,126 @@ class TestMultiAuthAndMigratedHost(unittest.TestCase):
         self.assertTrue(res["spHeader"]["success"])
         mock_reauth.assert_called_once()
 
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_saml2_rejects_non_authenticated_or_missing_csrf_and_resets_flag(self, mock_post, mock_get):
+        epw_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        epw_resp.json.return_value = {"data": {"samlToken": "saml-sample"}}
+        mock_get.return_value = epw_resp
+
+        for sp_header in (
+            {"success": True, "authLevel": "MFA_REQUIRED", "csrf": "c1"},
+            {"success": True, "authLevel": "SESSION_AUTHENTICATED", "csrf": ""},
+        ):
+            self.client._multiauth_authenticated = True
+            bad_saml = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+            bad_saml.json.return_value = {"spHeader": sp_header}
+            mock_post.return_value = bad_saml
+            with self.assertRaises(LoginFailedException):
+                self.client._exchange_epw_saml_for_pc_session(username="user@example.com")
+            self.assertFalse(self.client._multiauth_authenticated)
+
+        # Non-dict JSON guards on authenticateToken and verifycode
+        mock_get.return_value = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        auth_emp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_emp.json.return_value = {"success": True, "idToken": "token-emp", "authProvider": "EMPOWER"}
+        list_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        list_resp.json.return_value = ["unexpected"]
+        mock_post.side_effect = [auth_emp, list_resp]
+        with self.assertRaises(LoginFailedException):
+            self.client.login("user@example.com", "pw")
+
+        self.client._auth_flow = "multiauth_empower"
+        mock_post.side_effect = [list_resp]
+        with self.assertRaises(LoginFailedException):
+            self.client.submit_2fa_code("123456", mode="SMS")
+
+        # TOTP_CHECK_DEVICE sets auth_flow=multiauth_empower
+        self.client._auth_flow = "legacy"
+        totp_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        totp_resp.json.return_value = {"state": "TOTP_CHECK_DEVICE"}
+        mock_post.side_effect = [auth_emp, totp_resp]
+        with self.assertRaises(RequireTwoFactorException):
+            self.client.login("user@example.com", "pw")
+        self.assertEqual(self.client._auth_flow, "multiauth_empower")
+
+        # Stale _multiauth_authenticated flag cleared on 403/load_session/identify_user
+        self.client._multiauth_authenticated = True
+        self.client.password_provider = None
+        mock_post.side_effect = [MagicMock(status_code=403, text="Forbidden")]
+        with self.assertRaises(SessionExpiredError):
+            self.client.fetch("/newaccount/getAccounts")
+        self.assertFalse(self.client._multiauth_authenticated)
+
+        self.client._multiauth_authenticated = True
+        self.client.save_session(self.session_file)
+        self.client.load_session(self.session_file)
+        self.assertFalse(self.client._multiauth_authenticated)
+
+        self.client._multiauth_authenticated = True
+        self.client.mock_mode = True
+        self.client.identify_user("other@example.com")
+        self.assertFalse(self.client._multiauth_authenticated)
+
+    @patch("requests.Session.get")
+    @patch("requests.Session.post")
+    def test_persistent_403_and_reloaded_empower_session_recovery(self, mock_post, mock_get):
+        # Reload a saved multiauth_empower session and recover end-to-end from 403 via getEPWToken + SAML2
+        self.session_file.write_text(
+            json.dumps({
+                "version": 2,
+                "base_url": "https://pc-api.empower-retirement.com",
+                "csrf": "stale-csrf",
+                "auth_flow": "multiauth_empower",
+                "username": "user@example.com",
+                "cookies": [{"name": "PM-INDID-TOKEN", "value": "dev-tok", "domain": "ira.empower-retirement.com", "path": "/"}],
+            }),
+            encoding="utf-8",
+        )
+        reloaded = EmpowerDashboardClient(
+            session_file=self.session_file,
+            mock_mode=False,
+            password_provider=lambda: "pw",
+        )
+        boot_resp = MagicMock(text="<html>window.csrf = 'boot-csrf';</html>")
+        epw_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        epw_resp.json.return_value = {"data": {"samlToken": "saml-sample"}}
+        mock_get.side_effect = [boot_resp, epw_resp]
+
+        forbidden = MagicMock(status_code=403, text="Forbidden")
+        auth_emp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        auth_emp.json.return_value = {"success": True, "idToken": "token-emp", "authProvider": "EMPOWER"}
+        ira_ok = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_ok.json.return_value = {"state": "AUTHENTICATED"}
+        saml_ok = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        saml_ok.json.return_value = {
+            "spHeader": {"success": True, "authLevel": "SESSION_AUTHENTICATED", "csrf": "fresh-csrf"}
+        }
+        acct_ok = MagicMock(status_code=200, text="{}")
+        acct_ok.json.return_value = {"spHeader": {"success": True, "csrf": "fresh-csrf"}, "spData": {"accounts": []}}
+        mock_post.side_effect = [forbidden, auth_emp, ira_ok, saml_ok, acct_ok]
+
+        res = reloaded.fetch("/newaccount/getAccounts")
+        self.assertTrue(res["spHeader"]["success"])
+        self.assertEqual(reloaded.csrf, "fresh-csrf")
+        self.assertEqual(mock_post.call_args_list[4].kwargs["data"]["csrf"], "fresh-csrf")
+
+        # Persistent 403 after successful re-auth stops after exactly one reauthenticate()
+        with patch.object(reloaded, "reauthenticate") as mock_reauth:
+            mock_post.side_effect = [forbidden, forbidden]
+            with self.assertRaises(SessionExpiredError) as ctx:
+                reloaded.fetch("/newaccount/getAccounts")
+            self.assertEqual(ctx.exception.status_code, 403)
+            mock_reauth.assert_called_once()
+
+        # Re-auth hitting ACTIVATION_CODE_INFO propagates RequireTwoFactorException
+        mock_get.side_effect = [boot_resp]
+        ira_mfa = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        ira_mfa.json.return_value = {"state": "ACTIVATION_CODE_INFO"}
+        mock_post.side_effect = [forbidden, auth_emp, ira_mfa]
+        with self.assertRaises(RequireTwoFactorException):
+            reloaded.fetch("/newaccount/getAccounts")
+
 
 if __name__ == "__main__":
     unittest.main()

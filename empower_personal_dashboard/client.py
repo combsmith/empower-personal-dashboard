@@ -493,6 +493,7 @@ class EmpowerDashboardClient:
 
         resp = self.post(endpoint, payload)
         if resp.status_code in (401, 403):
+            self._multiauth_authenticated = False
             err_label = "HTTP 401 Unauthorized" if resp.status_code == 401 else "HTTP 403"
             reauth_res = self._attempt_auto_reauth(endpoint, data, err_label, resp.status_code)
             if reauth_res is not None:
@@ -536,6 +537,7 @@ class EmpowerDashboardClient:
                     err_code = first_err.get("code")
 
             if err_code in (201, 202, 203) or "session" in err_msg.lower():
+                self._multiauth_authenticated = False
                 reauth_res = self._attempt_auto_reauth(endpoint, data, err_msg, err_code)
                 if reauth_res is not None:
                     return reauth_res
@@ -596,6 +598,7 @@ class EmpowerDashboardClient:
         Identify user and determine device binding / authentication state.
         Automatically handles unified platform migration (Code 920).
         """
+        self._multiauth_authenticated = False
         if self.mock_mode:
             self.username = username
             return {
@@ -792,6 +795,8 @@ class EmpowerDashboardClient:
         except ValueError as e:
             raise LoginFailedException(f"Malformed response from SAML2 SSO endpoint: {e}") from e
         sp_header, _ = self._validate_login_response(res_json, "SAML2 SSO endpoint")
+        auth_level = sp_header.get("authLevel", "")
+        new_csrf = sp_header.get("csrf")
         if not sp_header.get("success", False):
             errors = sp_header.get("errors", [])
             err_msg = "SAML2 SSO exchange failed"
@@ -799,10 +804,15 @@ class EmpowerDashboardClient:
             if isinstance(errors, list) and errors and isinstance(errors[0], dict):
                 err_msg = errors[0].get("message", err_msg)
                 err_code = errors[0].get("code")
+            self._multiauth_authenticated = False
             raise LoginFailedException(f"Authentication failed: {err_msg}", error_code=err_code)
+        if auth_level != "SESSION_AUTHENTICATED" or not isinstance(new_csrf, str) or not new_csrf.strip():
+            self._multiauth_authenticated = False
+            raise LoginFailedException(
+                f"Authentication failed: SAML2 SSO exchange did not establish an authenticated session (authLevel={auth_level!r})"
+            )
 
-        if sp_header.get("csrf"):
-            self.csrf = sp_header["csrf"]
+        self.csrf = new_csrf
         raw_user = sp_header.get("username") or username or self.username
         self.username = clean_api_text(raw_user) if raw_user else None
         self._auth_flow = "multiauth_empower"
@@ -843,10 +853,12 @@ class EmpowerDashboardClient:
             data = resp.json()
         except ValueError as e:
             raise LoginFailedException(f"Malformed response from unified login endpoint: {e}") from e
-        if isinstance(data, dict) and data.get("status") == "FAIL":
+        if not isinstance(data, dict):
+            raise LoginFailedException("Malformed response from unified login endpoint: expected JSON object")
+        if data.get("status") == "FAIL":
             reason = self._extract_json_error_summary(resp) or "Unified sign-in rejected"
             raise LoginFailedException(f"Authentication failed: {reason}")
-        state = str(data.get("state") or "") if isinstance(data, dict) else ""
+        state = str(data.get("state") or "")
         if state in ("", "AUTHENTICATED", "FULLY_AUTHENTICATED"):
             return self._exchange_epw_saml_for_pc_session(username=username)
         if state == "ACTIVATION_CODE_INFO":
@@ -854,6 +866,8 @@ class EmpowerDashboardClient:
             self.username = clean_api_text(username) if username else self.username
             raise RequireTwoFactorException("Two-factor authentication required for this device.")
         if state == "TOTP_CHECK_DEVICE":
+            self._auth_flow = "multiauth_empower"
+            self.username = clean_api_text(username) if username else self.username
             raise RequireTwoFactorException(
                 "Empower unified login (authProvider=EMPOWER, state=TOTP_CHECK_DEVICE) requires interactive "
                 "TOTP MFA in a browser. Sign in at https://www.empower.com/ and import the session with "
@@ -983,7 +997,9 @@ class EmpowerDashboardClient:
             verify_json = verify_resp.json()
         except ValueError as e:
             raise LoginFailedException(f"Malformed response from 2FA verification endpoint: {e}") from e
-        if isinstance(verify_json, dict) and (verify_json.get("status") == "FAIL" or verify_json.get("errors") is True):
+        if not isinstance(verify_json, dict):
+            raise LoginFailedException("Malformed response from 2FA verification endpoint: expected JSON object")
+        if verify_json.get("status") == "FAIL" or verify_json.get("errors") is True:
             reason = self._extract_json_error_summary(verify_resp) or "Invalid verification code"
             raise LoginFailedException(f"2FA verification failed: {reason}")
         return self._exchange_epw_saml_for_pc_session(username=self.username)
@@ -1476,6 +1492,7 @@ class EmpowerDashboardClient:
         self.base_url = matched_base
         self.api_endpoint = f"{self.base_url}/api"
         self.csrf = csrf
+        self._multiauth_authenticated = False
         self.session.cookies.clear()
         for name, value in parsed_cookies:
             self.session.cookies.set_cookie(
@@ -1632,6 +1649,7 @@ class EmpowerDashboardClient:
                 data = json.load(f)
 
             self.csrf = data.get("csrf", "") if isinstance(data.get("csrf"), str) else ""
+            self._multiauth_authenticated = False
             raw_fp = data.get("device_fingerprint")
             if isinstance(raw_fp, str) and raw_fp.strip():
                 self.device_fingerprint = raw_fp.strip()
